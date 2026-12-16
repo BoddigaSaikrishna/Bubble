@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer electric blue ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,28A26,26 0,1 1,28 54A26,26 0,0 1,54 28Z"
+        android:strokeWidth="3.5"
+        android:strokeColor="#00D2FF" />
+    <!-- Inner violet core -->
+    <path
+        android:fillColor="#7C4DFF"
+        android:pathData="M54,37A17,17 0,1 1,37 54A17,17 0,0 1,54 37Z" />
+    <!-- Specular core glow -->
+    <path
+        android:fillColor="#2979FF"
+        android:pathData="M54,42A12,12 0,1 1,42 54A12,12 0,0 1,54 42Z" />
+    <!-- Soundwave bars inside orb -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M45,51h3v6h-3zM52.5,46h3v16h-3zM60,49h3v10h-3z" />
+</vector>
