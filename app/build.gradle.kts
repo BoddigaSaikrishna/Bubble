@@ -105,6 +105,31 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
+    // AGP 8.12.3 fails :app:buildReleasePreBundle when ABI splits are enabled alongside
+    // resource shrinking (https://issuetracker.google.com/402800800). Disable APK splits
+    // only for bundle tasks so both ABI-split APKs and AAB builds succeed cleanly.
+    val isBuildingBundle = gradle.startParameter.taskNames.any {
+        it.contains("bundle", ignoreCase = true)
+    }
+    splits {
+        abi {
+            isEnable = !isBuildingBundle
+            reset()
+            include("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+            isUniversalApk = true
+        }
+    }
+    bundle {
+        abi {
+            enableSplit = true
+        }
+        language {
+            enableSplit = true
+        }
+        density {
+            enableSplit = true
+        }
+    }
 }
 
 kapt {
