@@ -21,7 +21,6 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
-import android.util.Log
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.setContent
@@ -39,6 +38,7 @@ import com.app.assistant.viewmodel.MainViewModelFactory
 import com.app.assistant.viewmodel.SettingsViewModel
 import com.app.assistant.viewmodel.SettingsViewModelFactory
 import com.app.assistant.viewmodel.UIEvent
+import com.app.assistant.viewmodel.onBiometricOutcome
 import com.app.assistant.viewmodel.onLocationFailed
 import com.app.assistant.viewmodel.onLocationReceived
 import com.google.android.gms.common.api.ResolvableApiException
@@ -52,7 +52,12 @@ import com.google.android.gms.location.LocationSettingsResponse
 import com.google.android.gms.location.Priority
 import com.google.android.gms.location.SettingsClient
 import com.google.android.gms.tasks.Task
+import com.app.assistant.voice.VoiceErrorMapper
+import com.app.assistant.voice.WakeWordForegroundService
+import com.app.assistant.voice.WakeWordServiceState
+import com.app.assistant.voice.WakeWordState
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -63,10 +68,22 @@ class MainActivity : FragmentActivity() {
 
     private val settingsViewModel: SettingsViewModel by viewModels {
         SettingsViewModelFactory(
-            com.app.assistant.repository.SettingsRepository(application),
+            com.app.assistant.repository.SettingsRepository.getInstance(application),
             com.app.assistant.viewmodel.MainViewModelFactory.okHttpClient,
             com.app.assistant.viewmodel.MainViewModelFactory.customConfigHttpClient
         )
+    }
+
+    private val voiceEnrollmentViewModel: com.app.assistant.viewmodel.VoiceEnrollmentViewModel by viewModels {
+        com.app.assistant.viewmodel.VoiceEnrollmentViewModelFactory(
+            application,
+            com.app.assistant.repository.SettingsRepository.getInstance(application),
+            com.app.assistant.viewmodel.MainViewModelFactory.okHttpClient
+        )
+    }
+
+    private val memoryViewModel: com.app.assistant.viewmodel.MemoryViewModel by viewModels {
+        com.app.assistant.viewmodel.MemoryViewModelFactory(application)
     }
 
     private lateinit var textToSpeechManager: com.app.assistant.tts.TtsManager
@@ -75,6 +92,7 @@ class MainActivity : FragmentActivity() {
     private var isScreenServiceRunning = false
     private var isActivityStarted = false
     private var activeCollectionJob: kotlinx.coroutines.Job? = null
+    private var lastWakeWordTriggerMs: Long = 0L
 
     private val screenCaptureLauncher = registerForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
@@ -108,7 +126,7 @@ class MainActivity : FragmentActivity() {
             }
             screenCaptureLauncher.launch(intent)
         } catch (e: Exception) {
-            Log.e("MainActivity", "Failed to launch screen capture intent", e)
+            com.app.assistant.common.RedactingLogger.e("MainActivity", "Failed to launch screen capture intent", e)
             Toast.makeText(this, "Screen capture not supported or failed to launch", Toast.LENGTH_SHORT).show()
         }
     }
@@ -127,7 +145,7 @@ class MainActivity : FragmentActivity() {
         
         textToSpeechManager = com.app.assistant.tts.TtsEngineSelector(
             context = this,
-            settingsRepository = com.app.assistant.repository.SettingsRepository(application)
+            settingsRepository = com.app.assistant.repository.SettingsRepository.getInstance(application)
         ) { isSpeaking ->
             viewModel.setSpeaking(isSpeaking)
             if (::speechRecognizerManager.isInitialized) {
@@ -138,6 +156,42 @@ class MainActivity : FragmentActivity() {
         speechRecognizerManager.preLoadModelAsync()
         speechRecognizerManager.shouldIgnoreUiHidden = {
             viewModel.isScreenModeActive.value
+        }
+        speechRecognizerManager.onBargeInRequested = {
+            runOnUiThread {
+                textToSpeechManager.stop()
+                viewModel.setSpeaking(false)
+            }
+        }
+        speechRecognizerManager.onAudioFocusLost = {
+            runOnUiThread {
+                pendingMicRestartJob?.cancel()
+                pendingMicRestartJob = null
+                viewModel.isWakePhraseRestartPending = false
+                viewModel.setListening(false)
+                viewModel.setVoiceProcessing(false)
+                viewModel.setMicReady(false)
+                viewModel.conversationStateMachine.onAudioFocusLost()
+            }
+        }
+        speechRecognizerManager.onErrorWithMessage = { errorCode, message ->
+            runOnUiThread {
+                val suppressInHandsFree = viewModel.isHandsFreeModeActive.value &&
+                    (errorCode == SpeechRecognizer.ERROR_NO_MATCH ||
+                        errorCode == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                viewModel.onVoiceError(if (suppressInHandsFree) "" else message)
+            }
+        }
+
+        WakeWordServiceState.onStopRequestedFromNotification = {
+            runOnUiThread {
+                settingsViewModel.updateWakeWordEnabled(false)
+            }
+        }
+        WakeWordServiceState.onMuteToggleRequestedFromNotification = {
+            runOnUiThread {
+                viewModel.setMicMuted(WakeWordServiceState.isMuted.value)
+            }
         }
 
         com.app.assistant.camera.ScreenCaptureServiceHelper.onServiceStopped = {
@@ -173,6 +227,8 @@ class MainActivity : FragmentActivity() {
             BubblyAppRoot(
                 mainViewModel = viewModel,
                 settingsViewModel = settingsViewModel,
+                voiceEnrollmentViewModel = voiceEnrollmentViewModel,
+                memoryViewModel = memoryViewModel,
                 onToggleVisionMode = {
                     toggleVisionModeWithPermissionCheck()
                 },
@@ -181,17 +237,121 @@ class MainActivity : FragmentActivity() {
                 }
             )
         }
+
+        handleWakeWordIntent(intent)
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleWakeWordIntent(intent)
+    }
+
+    private fun handleWakeWordIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(WakeWordForegroundService.EXTRA_WAKE_WORD_TRIGGERED, false) == true) {
+            intent.removeExtra(WakeWordForegroundService.EXTRA_WAKE_WORD_TRIGGERED)
+            handleWakeWordTrigger()
+        }
+    }
+
+    private fun handleWakeWordTrigger() {
+        val now = System.currentTimeMillis()
+        if (now - lastWakeWordTriggerMs < WAKE_WORD_TRIGGER_DEBOUNCE_MS) return
+        lastWakeWordTriggerMs = now
+
+        if (viewModel.isMicMuted.value) return
+        WakeWordForegroundService.cancelWakeAlertNotification(this)
+        triggerVibration()
+        if (textToSpeechManager.isSpeaking()) {
+            textToSpeechManager.stop()
+            viewModel.setSpeaking(false)
+        }
+        if (::speechRecognizerManager.isInitialized && !speechRecognizerManager.isListeningActive()) {
+            val wakeState = WakeWordServiceState.state.value
+            val needsMicReleaseDelay = wakeState == WakeWordState.LISTENING ||
+                wakeState == WakeWordState.STARTING ||
+                wakeState == WakeWordState.TRIGGERED
+            if (needsMicReleaseDelay) {
+                pendingMicRestartJob?.cancel()
+                viewModel.isWakePhraseRestartPending = true
+                pauseWakeWordForActiveCapture()
+                pendingMicRestartJob = lifecycleScope.launch {
+                    delay(180)
+                    viewModel.isWakePhraseRestartPending = false
+                    if (!viewModel.isMicMuted.value && !speechRecognizerManager.isListeningActive()) {
+                        startSpeechRecognition(
+                            isHandsFree = viewModel.isHandsFreeModeActive.value,
+                            fromWakePhrase = true
+                        )
+                    }
+                }
+            } else {
+                startSpeechRecognition(
+                    isHandsFree = viewModel.isHandsFreeModeActive.value,
+                    fromWakePhrase = true
+                )
+            }
+        }
+    }
+
+    private fun shouldRunWakeWordService(): Boolean {
+        return com.app.assistant.voice.WakePhraseActivationPolicy.canRunLocalWakeWord(
+            isWakeWordEnabled = settingsViewModel.isWakeWordEnabled.value,
+            isModelInstalled = settingsViewModel.isWakeWordModelInstalled.value,
+            hasMicPermission = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    private fun pauseWakeWordForActiveCapture() {
+        val state = WakeWordServiceState.state.value
+        if (state == WakeWordState.LISTENING ||
+            state == WakeWordState.STARTING ||
+            state == WakeWordState.TRIGGERED
+        ) {
+            WakeWordForegroundService.sendAction(this, WakeWordForegroundService.ACTION_PAUSE)
+        }
+    }
+
+    private fun resumeWakeWordIfAppropriate() {
+        val shouldResume = com.app.assistant.voice.WakePhraseActivationPolicy.shouldResumeWakeWordAfterCommand(
+            canRunWakeWord = shouldRunWakeWordService(),
+            isHandsFreeActive = viewModel.isHandsFreeModeActive.value,
+            isListening = viewModel.isListening.value,
+            isVoiceProcessing = viewModel.isVoiceProcessing.value,
+            isSpeaking = viewModel.isSpeaking.value,
+            isSecurityVoiceCapturing = viewModel.activeAuthChallenge.value?.isCapturingVoice == true,
+            isWakePhraseRestartPending = viewModel.isWakePhraseRestartPending,
+            isRecognizerActive = ::speechRecognizerManager.isInitialized && speechRecognizerManager.isListeningActive(),
+            currentWakeWordState = WakeWordServiceState.state.value
+        )
+        if (shouldResume) {
+            WakeWordForegroundService.sendAction(this, WakeWordForegroundService.ACTION_RESUME)
+        }
+    }
+
+    private var pendingMicRestartJob: kotlinx.coroutines.Job? = null
 
     override fun onStart() {
         super.onStart()
         isActivityStarted = true
+        WakeWordServiceState.isAppInForeground = true
+        WakeWordForegroundService.cancelWakeAlertNotification(this)
         updateCollectionState()
     }
 
     override fun onStop() {
         super.onStop()
+        pendingMicRestartJob?.cancel()
+        pendingMicRestartJob = null
+        viewModel.isWakePhraseRestartPending = false
+        viewModel.conversationStateMachine.onAppBackgrounded(
+            keepListeningForScreenMode = viewModel.isScreenModeActive.value
+        )
         isActivityStarted = false
+        WakeWordServiceState.isAppInForeground = false
         updateCollectionState()
     }
 
@@ -207,7 +367,7 @@ class MainActivity : FragmentActivity() {
     private fun startActiveCollection() {
         if (activeCollectionJob != null) return
         
-        Log.d("MainActivity", "Starting active flow collection (Activity started: $isActivityStarted, Screen mode active: ${viewModel.isScreenModeActive.value})")
+        com.app.assistant.common.RedactingLogger.d("MainActivity", "Starting active flow collection (Activity started: $isActivityStarted, Screen mode active: ${viewModel.isScreenModeActive.value})")
         activeCollectionJob = lifecycleScope.launch {
             // uiEvent collection
             launch {
@@ -224,6 +384,14 @@ class MainActivity : FragmentActivity() {
                     }
                     com.app.assistant.camera.ScreenCaptureServiceHelper.isMicMuted = muted
                     com.app.assistant.camera.ScreenCaptureServiceHelper.onStateChanged?.invoke()
+                    val wwState = WakeWordServiceState.state.value
+                    val wwRunning = wwState == WakeWordState.LISTENING ||
+                        wwState == WakeWordState.MUTED ||
+                        wwState == WakeWordState.PAUSED_FOR_COMMAND ||
+                        wwState == WakeWordState.STARTING
+                    if (wwRunning && WakeWordServiceState.isMuted.value != muted) {
+                        WakeWordForegroundService.sendMuteSync(this@MainActivity, muted)
+                    }
                 }
             }
             
@@ -236,6 +404,7 @@ class MainActivity : FragmentActivity() {
                     
                     if (active) {
                         wasHandsFreeActive = true
+                        pauseWakeWordForActiveCapture()
                         if (::speechRecognizerManager.isInitialized && !speechRecognizerManager.isListeningActive()) {
                             startSpeechRecognition(isHandsFree = true)
                         }
@@ -243,7 +412,73 @@ class MainActivity : FragmentActivity() {
                         if (wasHandsFreeActive) {
                             wasHandsFreeActive = false
                             speechRecognizerManager.stop()
+                            resumeWakeWordIfAppropriate()
                         }
+                    }
+                }
+            }
+
+            // Wake-word foreground service lifecycle sync
+            launch {
+                combine(
+                    settingsViewModel.isWakeWordEnabled,
+                    settingsViewModel.isWakeWordModelInstalled
+                ) { enabled, installed -> enabled to installed }.collect { (enabled, installed) ->
+                    if (enabled && installed) {
+                        val hasMic = ContextCompat.checkSelfPermission(
+                            this@MainActivity,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (!hasMic) {
+                            settingsViewModel.updateWakeWordEnabled(false)
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Microphone permission is required for \"Hey Bubbly\" wake word.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else {
+                            val wwState = WakeWordServiceState.state.value
+                            val shouldStart = wwState == WakeWordState.STOPPED ||
+                                wwState == WakeWordState.MODEL_MISSING ||
+                                wwState == WakeWordState.PERMISSION_DENIED ||
+                                wwState == WakeWordState.ERROR
+                            if (shouldStart && !viewModel.isHandsFreeModeActive.value) {
+                                WakeWordServiceState.setMuted(viewModel.isMicMuted.value)
+                                WakeWordForegroundService.sendAction(
+                                    this@MainActivity,
+                                    WakeWordForegroundService.ACTION_START
+                                )
+                            }
+                        }
+                    } else if (WakeWordServiceState.state.value != WakeWordState.STOPPED) {
+                        WakeWordForegroundService.sendAction(
+                            this@MainActivity,
+                            WakeWordForegroundService.ACTION_STOP
+                        )
+                    }
+                }
+            }
+
+            // Wake-word detection events -> hand off to command recognition
+            launch {
+                WakeWordServiceState.detectionEvents.collect {
+                    handleWakeWordTrigger()
+                }
+            }
+
+            // Auto-resume wake-word service once command capture & TTS finish
+            launch {
+                combine(
+                    viewModel.isListening,
+                    viewModel.isVoiceProcessing,
+                    viewModel.isSpeaking,
+                    viewModel.isHandsFreeModeActive
+                ) { listening, processing, speaking, handsFree ->
+                    !listening && !processing && !speaking && !handsFree
+                }.collect { isIdle ->
+                    if (isIdle) {
+                        delay(600)
+                        resumeWakeWordIfAppropriate()
                     }
                 }
             }
@@ -252,7 +487,7 @@ class MainActivity : FragmentActivity() {
 
     private fun stopActiveCollection() {
         if (activeCollectionJob == null) return
-        Log.d("MainActivity", "Stopping active flow collection")
+        com.app.assistant.common.RedactingLogger.d("MainActivity", "Stopping active flow collection")
         activeCollectionJob?.cancel()
         activeCollectionJob = null
     }
@@ -273,7 +508,7 @@ class MainActivity : FragmentActivity() {
                     }
                     startActivity(intent)
                 } catch (e: Exception) {
-                    Log.e("MainActivity", "Error starting intent", e)
+                    com.app.assistant.common.RedactingLogger.e("MainActivity", "Error starting intent", e)
                 }
             }
 
@@ -295,7 +530,36 @@ class MainActivity : FragmentActivity() {
                 startSpeechRecognition(isHandsFree = viewModel.isHandsFreeModeActive.value)
             }
 
+            is UIEvent.RestartCommandListening -> {
+                com.app.assistant.common.RedactingLogger.i(
+                    "MainActivity",
+                    "Handling UIEvent.RestartCommandListening fromWake=${event.fromWakePhrase} delayMs=${event.delayMs}."
+                )
+                pendingMicRestartJob?.cancel()
+                viewModel.isWakePhraseRestartPending = true
+                pauseWakeWordForActiveCapture()
+                pendingMicRestartJob = lifecycleScope.launch {
+                    // Let prior one-shot SpeechRecognizer or KWS AudioRecord finish releasing cleanly.
+                    delay(event.delayMs)
+                    viewModel.isWakePhraseRestartPending = false
+                    if (!viewModel.isMicMuted.value && !viewModel.isSpeaking.value) {
+                        com.app.assistant.common.RedactingLogger.i("MainActivity", "Restarting command listening after wake phrase.")
+                        startSpeechRecognition(
+                            isHandsFree = viewModel.isHandsFreeModeActive.value,
+                            fromWakePhrase = event.fromWakePhrase
+                        )
+                    } else {
+                        viewModel.conversationStateMachine.onInterruptedOrCancelled()
+                        com.app.assistant.common.RedactingLogger.i("MainActivity", "Skipped command restart (muted=${viewModel.isMicMuted.value}, speaking=${viewModel.isSpeaking.value}).")
+                    }
+                }
+            }
+
             is UIEvent.StopSpeechRecognition -> {
+                pendingMicRestartJob?.cancel()
+                pendingMicRestartJob = null
+                viewModel.isWakePhraseRestartPending = false
+                viewModel.conversationStateMachine.onInterruptedOrCancelled()
                 speechRecognizerManager.stop()
             }
 
@@ -307,8 +571,26 @@ class MainActivity : FragmentActivity() {
                 try {
                     event.exception.startResolutionForResult(this@MainActivity, 104)
                 } catch (sendEx: IntentSender.SendIntentException) {
-                    Log.e("MainActivity", "Error showing location settings dialog: ${sendEx.message}")
+                    com.app.assistant.common.RedactingLogger.e("MainActivity", "Error showing location settings dialog: ${sendEx.message}")
                 }
+            }
+
+            is UIEvent.RequestBiometricAuth -> {
+                com.app.assistant.security.SecurityRuntime.getInstance(this@MainActivity)
+                    .biometricAuthManager
+                    .authenticate(
+                        activity = this@MainActivity,
+                        title = event.title,
+                        subtitle = event.subtitle,
+                        description = event.description,
+                        requireStrongOnly = event.requireStrongOnly,
+                        allowDeviceCredential = event.allowDeviceCredential,
+                        onOutcome = { outcome ->
+                            runOnUiThread {
+                                viewModel.onBiometricOutcome(outcome)
+                            }
+                        }
+                    )
             }
         }
     }
@@ -327,28 +609,40 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun startSpeechRecognition(isHandsFree: Boolean = false) {
+    private fun startSpeechRecognition(
+        isHandsFree: Boolean = false,
+        fromWakePhrase: Boolean = false
+    ) {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            viewModel.conversationStateMachine.onPermissionDenied()
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 101)
             return
         }
+
+        // Prevent microphone contention with the foreground wake-word spotter
+        pauseWakeWordForActiveCapture()
 
         if (textToSpeechManager.isSpeaking()) {
             textToSpeechManager.stop()
         }
 
+        val sessionId = viewModel.conversationStateMachine.beginListeningSession(fromWakePhrase = fromWakePhrase)
+
         speechRecognizerManager.startListening(
             isHandsFree = isHandsFree,
             listener = object : com.app.assistant.speech.SpeechRecognizerManager.SpeechListener {
                 override fun onReadyForSpeech() {
+                    if (sessionId != viewModel.conversationStateMachine.currentSessionId()) return
                     viewModel.setMicReady(true)
                 }
 
                 override fun onAudioLevelChanged(level: Float) {
+                    if (sessionId != viewModel.conversationStateMachine.currentSessionId()) return
                     viewModel.setAudioAmplitude(level)
                 }
 
                 override fun onBeginningOfSpeech() {
+                    if (sessionId != viewModel.conversationStateMachine.currentSessionId()) return
                     viewModel.setListening(true)
                     viewModel.setVoiceProcessing(false)
                     if (textToSpeechManager.isSpeaking()) {
@@ -357,6 +651,7 @@ class MainActivity : FragmentActivity() {
                 }
 
                 override fun onEndOfSpeech() {
+                    if (sessionId != viewModel.conversationStateMachine.currentSessionId()) return
                     viewModel.setListening(false)
                     viewModel.setVoiceProcessing(true)
                     viewModel.setAudioAmplitude(0f)
@@ -364,15 +659,34 @@ class MainActivity : FragmentActivity() {
                 }
 
                 override fun onError(errorCode: Int) {
-                    viewModel.setListening(false)
-                    viewModel.setVoiceProcessing(false)
-                    viewModel.setMicReady(false)
-                    viewModel.setAudioAmplitude(0f)
-                    if (viewModel.isHandsFreeModeActive.value) {
-                        lifecycleScope.launch {
-                            delay(500)
-                            if (viewModel.isHandsFreeModeActive.value) {
-                                startSpeechRecognition(isHandsFree = true)
+                    val recovery = viewModel.handleSpeechError(sessionId, errorCode, isHandsFree)
+                    when {
+                        recovery is com.app.assistant.voice.RecoveryAction.RetryCommandListening &&
+                            !viewModel.isMicMuted.value && !viewModel.isSpeaking.value -> {
+                            pendingMicRestartJob?.cancel()
+                            pendingMicRestartJob = lifecycleScope.launch {
+                                delay(recovery.delayMs)
+                                viewModel.isWakePhraseRestartPending = false
+                                if (!viewModel.isMicMuted.value && !viewModel.isSpeaking.value) {
+                                    startSpeechRecognition(isHandsFree = isHandsFree, fromWakePhrase = true)
+                                }
+                            }
+                        }
+                        viewModel.isHandsFreeModeActive.value &&
+                            VoiceErrorMapper.isRetriableInHandsFree(errorCode) &&
+                            !viewModel.isMicMuted.value -> {
+                            pendingMicRestartJob?.cancel()
+                            pendingMicRestartJob = lifecycleScope.launch {
+                                delay(500)
+                                if (viewModel.isHandsFreeModeActive.value && !viewModel.isMicMuted.value) {
+                                    startSpeechRecognition(isHandsFree = true, fromWakePhrase = false)
+                                }
+                            }
+                        }
+                        !viewModel.isHandsFreeModeActive.value && !viewModel.isWakePhraseRestartPending -> {
+                            lifecycleScope.launch {
+                                delay(400)
+                                resumeWakeWordIfAppropriate()
                             }
                         }
                     }
@@ -388,9 +702,28 @@ class MainActivity : FragmentActivity() {
                     if (recognizedText.isNotBlank()) {
                         if (viewModel.isVisionModeActive.value || viewModel.isScreenModeActive.value) {
                             val startTimestamp = speechRecognizerManager.speechStartTimestamp
-                            viewModel.onSpeechRecognizedWithVision(recognizedText, startTimestamp)
+                            viewModel.onSpeechRecognizedWithVision(recognizedText, startTimestamp, sessionId)
                         } else {
-                            viewModel.onSpeechRecognized(recognizedText)
+                            viewModel.onSpeechRecognized(recognizedText, sessionId)
+                        }
+                    } else {
+                        val recovery = viewModel.handleEmptySpeechResult(sessionId)
+                        if (recovery is com.app.assistant.voice.RecoveryAction.RetryCommandListening &&
+                            !viewModel.isMicMuted.value && !viewModel.isSpeaking.value
+                        ) {
+                            pendingMicRestartJob?.cancel()
+                            pendingMicRestartJob = lifecycleScope.launch {
+                                delay(recovery.delayMs)
+                                viewModel.isWakePhraseRestartPending = false
+                                if (!viewModel.isMicMuted.value && !viewModel.isSpeaking.value) {
+                                    startSpeechRecognition(isHandsFree = isHandsFree, fromWakePhrase = true)
+                                }
+                            }
+                        } else if (!viewModel.isHandsFreeModeActive.value) {
+                            lifecycleScope.launch {
+                                delay(400)
+                                resumeWakeWordIfAppropriate()
+                            }
                         }
                     }
                 }
@@ -474,7 +807,7 @@ class MainActivity : FragmentActivity() {
                 try {
                     exception.startResolutionForResult(this@MainActivity, 104)
                 } catch (sendEx: IntentSender.SendIntentException) {
-                    Log.d("Location", "Error showing location settings dialog: ${sendEx.message}")
+                    com.app.assistant.common.RedactingLogger.d("Location", "Error showing location settings dialog: ${sendEx.message}")
                 }
             }
         }
@@ -501,7 +834,7 @@ class MainActivity : FragmentActivity() {
                 }
             }
         } catch (e: Exception) {
-            Log.e("MainActivity", "Vibration failed", e)
+            com.app.assistant.common.RedactingLogger.e("MainActivity", "Vibration failed", e)
         }
     }
 
@@ -524,7 +857,7 @@ class MainActivity : FragmentActivity() {
                 }
             }
         } catch (ex: Exception) {
-            ex.message?.let { Log.d("Exception Occurred", it) }
+            ex.message?.let { com.app.assistant.common.RedactingLogger.d("Exception Occurred", it) }
         }
     }
 
@@ -597,6 +930,8 @@ class MainActivity : FragmentActivity() {
         super.onDestroy()
         com.app.assistant.camera.ScreenCaptureServiceHelper.onServiceStopped = null
         com.app.assistant.camera.ScreenCaptureServiceHelper.onToggleMuteRequested = null
+        WakeWordServiceState.onStopRequestedFromNotification = null
+        WakeWordServiceState.onMuteToggleRequestedFromNotification = null
 
         if (isFinishing) {
             if (isScreenServiceRunning) {
@@ -605,5 +940,9 @@ class MainActivity : FragmentActivity() {
         }
         textToSpeechManager.shutdown()
         speechRecognizerManager.destroy()
+    }
+
+    companion object {
+        private const val WAKE_WORD_TRIGGER_DEBOUNCE_MS = 1500L
     }
 }

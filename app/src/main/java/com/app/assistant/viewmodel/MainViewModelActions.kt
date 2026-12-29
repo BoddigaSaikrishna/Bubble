@@ -3,14 +3,17 @@ package com.app.assistant.viewmodel
 import android.content.Intent
 import android.app.Application
 import androidx.lifecycle.viewModelScope
+import com.app.assistant.domain.PendingActionRequest
+import com.app.assistant.domain.SupportedActionType
 import com.app.assistant.model.Conversation
+import com.app.assistant.model.DeviceAction
 import com.app.assistant.util.Category
 import com.app.assistant.util.LockState
 import com.app.assistant.util.Constants.MAIN_CONTEXT
 import kotlinx.coroutines.launch
 import java.net.URI
 
-// Call Contact UseCase Delegate
+// Call Contact UseCase Delegate (Authorize -> Lookup Contact -> Explicit Confirm -> Execute)
 fun MainViewModel.callContact(
     itemId: Long,
     loadingItemId: Long,
@@ -19,7 +22,21 @@ fun MainViewModel.callContact(
 ) {
     if (chatList.isNotEmpty()) {
         val prompt = chatList.find { it.id == itemId }?.text ?: return
-        viewModelScope.launch {
+        val request = PendingActionRequest(
+            id = newSecurityRequestId(),
+            actionType = SupportedActionType.CALL,
+            title = "Outgoing Phone Call",
+            description = "Verify owner identity before looking up contacts and placing a phone call.",
+            targetLabel = "Phone call request"
+        )
+        executeWithAuthorization(
+            request = request,
+            loadingItemId = loadingItemId,
+            speak = speak,
+            category = category,
+            deferConfirmationUntilResolved = true
+        ) { authSource ->
+            var pendingAction: DeviceAction? = null
             callContactUseCase.execute(
                 prompt = prompt,
                 onPermissionRequest = { permissions ->
@@ -27,16 +44,53 @@ fun MainViewModel.callContact(
                     processResponse(getRandomResponse(ResponseStrings.permissionContactsCall(getApplication())), loadingItemId, speak, Category.OTHER)
                 },
                 onIntentTriggered = { action ->
-                    _uiEvent.send(UIEvent.StartIntent(action.toIntent()))
+                    // Capture instead of launching immediately so explicit confirmation runs with resolved details.
+                    pendingAction = action
                 },
                 onSuccess = { name, dialUri ->
-                    processResponse(
-                        name,
-                        loadingItemId,
-                        false,
-                        category,
-                        navigationURI = dialUri
-                    )
+                    val action = pendingAction
+                    if (action == null) {
+                        processResponse("Unable to prepare outgoing call.", loadingItemId, speak, Category.OTHER)
+                        return@execute
+                    }
+                    val policy = settingsRepository.getSecurityPolicy()
+                    if (securityRuntime.authorizationEngine.requiresExplicitConfirmation(SupportedActionType.CALL, policy)) {
+                        requestExplicitConfirmation(
+                            request = PendingActionRequest(
+                                id = newSecurityRequestId(),
+                                actionType = SupportedActionType.CALL,
+                                title = "Outgoing Phone Call",
+                                description = "Confirm to place this phone call now.",
+                                targetLabel = name,
+                                secondaryPayload = dialUri.schemeSpecificPart,
+                                requiresBiometricOrVoiceAuth = false,
+                                requiresExplicitConfirmation = true,
+                                isAuthorized = true,
+                                authorizationSource = authSource
+                            ),
+                            loadingItemId = loadingItemId,
+                            speak = speak,
+                            category = category
+                        ) {
+                            _uiEvent.send(UIEvent.StartIntent(action.toIntent()))
+                            processResponse(
+                                name,
+                                loadingItemId,
+                                false,
+                                category,
+                                navigationURI = dialUri
+                            )
+                        }
+                    } else {
+                        _uiEvent.send(UIEvent.StartIntent(action.toIntent()))
+                        processResponse(
+                            name,
+                            loadingItemId,
+                            false,
+                            category,
+                            navigationURI = dialUri
+                        )
+                    }
                 },
                 onFailure = { errorMsg ->
                     processResponse(errorMsg, loadingItemId, speak, Category.OTHER)
@@ -80,7 +134,7 @@ fun MainViewModel.playSong(
     }
 }
 
-// Navigate UseCase Delegate
+// Navigate UseCase Delegate (gated by independent authorization policy)
 fun MainViewModel.navigate(
     itemId: Long,
     loadingItemId: Long,
@@ -88,7 +142,14 @@ fun MainViewModel.navigate(
     category: Category,
 ) {
     val prompt = chatList.find { it.id == itemId }?.text ?: return
-    viewModelScope.launch {
+    val request = PendingActionRequest(
+        id = newSecurityRequestId(),
+        actionType = SupportedActionType.NAVIGATE,
+        title = "Maps Navigation",
+        description = "Authorize launching turn-by-turn navigation.",
+        targetLabel = prompt.take(80)
+    )
+    executeWithAuthorization(request, loadingItemId, speak, category) {
         navigateUseCase.execute(
             prompt = prompt,
             onIntentTriggered = { action ->
@@ -199,7 +260,7 @@ fun MainViewModel.onLocationFailed(
     }
 }
 
-// Set Alarm UseCase Delegate
+// Set Alarm UseCase Delegate (gated by independent authorization policy)
 fun MainViewModel.setAlarm(
     itemId: Long,
     loadingItemId: Long,
@@ -207,7 +268,14 @@ fun MainViewModel.setAlarm(
     category: Category,
 ) {
     val prompt = chatList.find { it.id == itemId }?.text ?: return
-    viewModelScope.launch {
+    val request = PendingActionRequest(
+        id = newSecurityRequestId(),
+        actionType = SupportedActionType.SET_ALARM,
+        title = "Set Alarm",
+        description = "Authorize creating an alarm on this device.",
+        targetLabel = prompt.take(80)
+    )
+    executeWithAuthorization(request, loadingItemId, speak, category) {
         setAlarmUseCase.execute(
             prompt = prompt,
             onPromptForTime = { dayMatch ->
@@ -242,7 +310,14 @@ fun MainViewModel.handleAlarmLockState(
     state: LockState.LockAlarm,
 ) {
     val prompt = chatList.find { it.id == itemId }?.text ?: return
-    viewModelScope.launch {
+    val request = PendingActionRequest(
+        id = newSecurityRequestId(),
+        actionType = SupportedActionType.SET_ALARM,
+        title = "Set Alarm",
+        description = "Authorize finalizing this alarm.",
+        targetLabel = prompt.take(80)
+    )
+    executeWithAuthorization(request, loadingItemId, speak, Category.ALARM) {
         setAlarmUseCase.execute(
             prompt = prompt,
             dayOverride = state.day,
@@ -261,7 +336,7 @@ fun MainViewModel.handleAlarmLockState(
     }
 }
 
-// Set Reminder UseCase Delegate
+// Set Reminder UseCase Delegate (gated by independent authorization policy)
 fun MainViewModel.setReminder(
     itemId: Long,
     loadingItemId: Long,
@@ -269,7 +344,14 @@ fun MainViewModel.setReminder(
     category: Category,
 ) {
     val prompt = chatList.find { it.id == itemId }?.text ?: return
-    viewModelScope.launch {
+    val request = PendingActionRequest(
+        id = newSecurityRequestId(),
+        actionType = SupportedActionType.SET_REMINDER,
+        title = "Set Reminder",
+        description = "Authorize creating a reminder on this device.",
+        targetLabel = prompt.take(80)
+    )
+    executeWithAuthorization(request, loadingItemId, speak, category) {
         setReminderUseCase.execute(
             prompt = prompt,
             onPromptForTime = { dayMatch, context ->
@@ -278,6 +360,13 @@ fun MainViewModel.setReminder(
             },
             onSuccess = { action ->
                 _uiEvent.send(UIEvent.StartIntent(action.toIntent()))
+                try {
+                    localMemoryRepository.saveReminder(
+                        title = prompt.take(120),
+                        displayTime = "Scheduled via Android Clock"
+                    )
+                } catch (_: Exception) {
+                }
                 processResponse(getRandomResponse(ResponseStrings.reminderSetSuccess(getApplication())), loadingItemId, speak, category)
             },
             onFailure = { errorMsg ->
@@ -294,7 +383,14 @@ fun MainViewModel.handleReminderLockState(
     state: LockState.LockReminder,
 ) {
     val prompt = chatList.find { it.id == itemId }?.text ?: return
-    viewModelScope.launch {
+    val request = PendingActionRequest(
+        id = newSecurityRequestId(),
+        actionType = SupportedActionType.SET_REMINDER,
+        title = "Set Reminder",
+        description = "Authorize finalizing this reminder.",
+        targetLabel = prompt.take(80)
+    )
+    executeWithAuthorization(request, loadingItemId, speak, Category.ALARM) {
         setReminderUseCase.execute(
             prompt = prompt,
             dayOverride = state.day,
@@ -305,6 +401,13 @@ fun MainViewModel.handleReminderLockState(
             onSuccess = { action ->
                 lockState = LockState.None
                 _uiEvent.send(UIEvent.StartIntent(action.toIntent()))
+                try {
+                    localMemoryRepository.saveReminder(
+                        title = state.context?.takeIf { it.isNotBlank() } ?: prompt.take(120),
+                        displayTime = prompt.take(60)
+                    )
+                } catch (_: Exception) {
+                }
                 processResponse(getRandomResponse(ResponseStrings.reminderSetSuccess(getApplication())), loadingItemId, speak, Category.ALARM)
             },
             onFailure = { errorMsg ->
@@ -320,4 +423,232 @@ fun MainViewModel.callAI(
     category: Category,
 ) {
     this.callAI(loadingItemId, speak, category)
+}
+
+/**
+ * Routes a validated [com.app.assistant.domain.StructuredIntent] through existing device use cases
+ * (always enforcing Phase 5 authorization + confirmation for sensitive actions).
+ * Actions whose Android executors arrive in Phases 7–8 remain honestly disclosed instead of faking success.
+ */
+fun MainViewModel.dispatchStructuredIntent(
+    intent: com.app.assistant.domain.StructuredIntent,
+    itemId: Long,
+    loadingItemId: Long,
+    speak: Boolean
+) {
+    if (intent.actionType != SupportedActionType.GENERAL_CHAT) {
+        viewModelScope.launch {
+            try {
+                localMemoryRepository.recordCommandUsage(intent.actionType.name)
+            } catch (_: Exception) {
+            }
+        }
+    }
+    when (intent.actionType) {
+        SupportedActionType.CALL -> callContact(itemId, loadingItemId, speak, Category.CALL)
+        SupportedActionType.NAVIGATE -> navigate(itemId, loadingItemId, speak, Category.NAVIGATION)
+        SupportedActionType.SET_ALARM -> setAlarm(itemId, loadingItemId, speak, Category.ALARM)
+        SupportedActionType.SET_REMINDER -> setReminder(itemId, loadingItemId, speak, Category.REMINDER)
+        SupportedActionType.PLAY_MUSIC -> playSong(itemId, loadingItemId, speak, Category.SONGS)
+        SupportedActionType.GET_WEATHER -> fetchWeather(itemId, loadingItemId, speak, Category.WEATHER)
+        SupportedActionType.SEND_SMS -> {
+            val recipientQuery = intent.slots["recipient"].orEmpty().trim()
+            val body = intent.slots["body"].orEmpty().trim()
+            val req = PendingActionRequest(
+                id = newSecurityRequestId(),
+                actionType = SupportedActionType.SEND_SMS,
+                title = "Send SMS Message",
+                description = "Verify owner identity before looking up the recipient and preparing SMS.",
+                targetLabel = recipientQuery.ifBlank { "SMS recipient" },
+                secondaryPayload = body.ifBlank { null }
+            )
+            executeWithAuthorization(
+                request = req,
+                loadingItemId = loadingItemId,
+                speak = speak,
+                category = Category.OTHER,
+                deferConfirmationUntilResolved = true
+            ) { authSource ->
+                val app = getApplication<Application>()
+                val directNumber = com.app.assistant.integrations.SmsActionService.validatePhoneNumber(recipientQuery)
+                val (resolvedName, resolvedNumber) = if (directNumber != null) {
+                    recipientQuery to directNumber
+                } else {
+                    val hasContactsPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+                        app, android.Manifest.permission.READ_CONTACTS
+                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                    if (!hasContactsPerm) {
+                        _uiEvent.send(UIEvent.RequestPermissions(arrayOf(android.Manifest.permission.READ_CONTACTS), 105))
+                        processResponse(
+                            "Grant Contacts permission so I can look up $recipientQuery before sending an SMS.",
+                            loadingItemId,
+                            speak,
+                            Category.OTHER
+                        )
+                        return@executeWithAuthorization
+                    }
+                    val contact = contactsRepository.findContactByName(recipientQuery)
+                    if (contact == null) {
+                        processResponse(
+                            "I couldn't find a contact matching \"$recipientQuery\" for SMS.",
+                            loadingItemId,
+                            speak,
+                            Category.OTHER
+                        )
+                        return@executeWithAuthorization
+                    }
+                    contact.name to contact.phoneNumber
+                }
+
+                val hasSendPerm = com.app.assistant.integrations.SmsActionService.hasSendSmsPermission(app)
+                val executeSms: suspend () -> Unit = {
+                    if (body.isNotBlank() && hasSendPerm) {
+                        when (val sendRes = com.app.assistant.integrations.SmsActionService.sendDirectSms(app, resolvedNumber, body)) {
+                            is com.app.assistant.common.AppResult.Success -> {
+                                processResponse("SMS sent to $resolvedName.", loadingItemId, speak, Category.OTHER)
+                            }
+                            is com.app.assistant.common.AppResult.Failure -> {
+                                _uiEvent.send(
+                                    UIEvent.StartIntent(
+                                        com.app.assistant.integrations.SmsActionService.buildComposeSmsIntent(resolvedNumber, body)
+                                    )
+                                )
+                                processResponse(
+                                    "${sendRes.message} Review and tap Send in Messages.",
+                                    loadingItemId,
+                                    speak,
+                                    Category.OTHER
+                                )
+                            }
+                        }
+                    } else {
+                        _uiEvent.send(
+                            UIEvent.StartIntent(
+                                com.app.assistant.integrations.SmsActionService.buildComposeSmsIntent(resolvedNumber, body)
+                            )
+                        )
+                        val guide = if (body.isBlank()) {
+                            "Opened Messages composer for $resolvedName so you can type and send your message."
+                        } else {
+                            "SEND_SMS permission is not granted. Opened Messages composer for $resolvedName with your draft ready."
+                        }
+                        processResponse(guide, loadingItemId, speak, Category.OTHER)
+                    }
+                }
+
+                val policy = settingsRepository.getSecurityPolicy()
+                if (securityRuntime.authorizationEngine.requiresExplicitConfirmation(SupportedActionType.SEND_SMS, policy)) {
+                    requestExplicitConfirmation(
+                        request = PendingActionRequest(
+                            id = newSecurityRequestId(),
+                            actionType = SupportedActionType.SEND_SMS,
+                            title = if (hasSendPerm && body.isNotBlank()) "Send SMS Message" else "Compose SMS Message",
+                            description = if (hasSendPerm && body.isNotBlank()) {
+                                "Confirm to send this SMS message now."
+                            } else {
+                                "Confirm to open Messages with this draft."
+                            },
+                            targetLabel = "$resolvedName ($resolvedNumber)",
+                            secondaryPayload = body.ifBlank { "(compose message in Messages app)" },
+                            requiresBiometricOrVoiceAuth = false,
+                            requiresExplicitConfirmation = true,
+                            isAuthorized = true,
+                            authorizationSource = authSource
+                        ),
+                        loadingItemId = loadingItemId,
+                        speak = speak,
+                        category = Category.OTHER,
+                        onConfirmed = executeSms
+                    )
+                } else {
+                    executeSms()
+                }
+            }
+        }
+        SupportedActionType.OPEN_APP -> {
+            val appName = intent.slots["app_name"].orEmpty().ifBlank { "requested app" }
+            val req = PendingActionRequest(
+                id = newSecurityRequestId(),
+                actionType = SupportedActionType.OPEN_APP,
+                title = "Open App",
+                description = "Verify owner identity before launching $appName.",
+                targetLabel = appName
+            )
+            executeWithAuthorization(req, loadingItemId, speak, Category.OTHER) {
+                when (val result = com.app.assistant.integrations.AppLauncherService.launchApp(getApplication(), appName)) {
+                    is com.app.assistant.common.AppResult.Success -> {
+                        processResponse("Opening ${result.data.label}.", loadingItemId, speak, Category.OTHER)
+                    }
+                    is com.app.assistant.common.AppResult.Failure -> {
+                        processResponse(result.message, loadingItemId, speak, Category.OTHER)
+                    }
+                }
+            }
+        }
+        SupportedActionType.READ_NOTIFICATIONS -> {
+            val filter = intent.slots["app_filter"]
+            val req = PendingActionRequest(
+                id = newSecurityRequestId(),
+                actionType = SupportedActionType.READ_NOTIFICATIONS,
+                title = "Read Notifications",
+                description = "Verify owner identity before reading recent notifications.",
+                targetLabel = filter ?: "All recent notifications"
+            )
+            executeWithAuthorization(req, loadingItemId, speak, Category.OTHER) {
+                val app = getApplication<Application>()
+                if (!com.app.assistant.integrations.NotificationSummaryStore.isListenerEnabled(app)) {
+                    val settingsIntent = android.content.Intent(
+                        android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS
+                    ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    _uiEvent.send(UIEvent.StartIntent(settingsIntent))
+                    processResponse(
+                        "Notification Access is turned off. I opened Android Settings — enable BUBBLY Notification Reader to let me read recent notifications locally.",
+                        loadingItemId,
+                        speak,
+                        Category.OTHER
+                    )
+                } else {
+                    val items = com.app.assistant.integrations.NotificationSummaryStore.getRecent(appFilter = filter, limit = 5)
+                    val summary = com.app.assistant.integrations.NotificationSummaryStore.formatSummary(items, filter)
+                    processResponse(summary, loadingItemId, speak, Category.OTHER)
+                }
+            }
+        }
+        SupportedActionType.SAVE_MEMORY -> {
+            val note = intent.slots["note"].orEmpty().trim()
+            val key = intent.slots["key"].orEmpty().trim().ifBlank { "Preference" }
+            val category = intent.slots["category"].orEmpty().trim()
+                .ifBlank { com.app.assistant.repository.LocalMemoryRepository.CATEGORY_PREFERENCE }
+            val req = PendingActionRequest(
+                id = newSecurityRequestId(),
+                actionType = SupportedActionType.SAVE_MEMORY,
+                title = "Save Local Memory",
+                description = "Verify owner identity before saving an encrypted local preference.",
+                targetLabel = note.take(80).ifBlank { "Preference note" }
+            )
+            executeWithAuthorization(req, loadingItemId, speak, Category.OTHER) {
+                if (note.isBlank()) {
+                    processResponse("What would you like me to remember?", loadingItemId, speak, Category.OTHER)
+                } else {
+                    try {
+                        localMemoryRepository.saveMemory(key = key, value = note, category = category)
+                        processResponse(
+                            "Saved encrypted locally in Memory & Reminders: \"$note\".",
+                            loadingItemId,
+                            speak,
+                            Category.OTHER
+                        )
+                    } catch (e: Exception) {
+                        processResponse(
+                            "Unable to encrypt and save memory: ${e.message ?: "Keystore unavailable"}",
+                            loadingItemId,
+                            speak,
+                            Category.OTHER
+                        )
+                    }
+                }
+            }
+        }
+        SupportedActionType.GENERAL_CHAT -> callAI(loadingItemId, speak, Category.OTHER)
+    }
 }

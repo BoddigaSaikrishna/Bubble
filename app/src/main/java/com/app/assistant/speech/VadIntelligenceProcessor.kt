@@ -1,6 +1,5 @@
 package com.app.assistant.speech
 
-import android.util.Log
 import com.k2fsa.sherpa.onnx.Vad
 import kotlin.math.max
 import kotlin.math.sqrt
@@ -43,11 +42,11 @@ class VadIntelligenceProcessor(
 
             if (currentSpeechDetected && !isSpeechActive) {
                 isSpeechActive = true
-                Log.d("VadIntelligenceProcessor", "VAD Speech start transition detected!")
+                com.app.assistant.common.RedactingLogger.d("VadIntelligenceProcessor", "VAD Speech start transition detected!")
                 listener.onSpeechStart()
             } else if (!currentSpeechDetected && isSpeechActive) {
                 isSpeechActive = false
-                Log.d("VadIntelligenceProcessor", "VAD Speech end transition detected!")
+                com.app.assistant.common.RedactingLogger.d("VadIntelligenceProcessor", "VAD Speech end transition detected!")
             }
 
             while (!vad.empty()) {
@@ -57,7 +56,7 @@ class VadIntelligenceProcessor(
                 val audioSamples = segment.samples
 
                 if (audioSamples.size < MIN_SAMPLES_REQUIRED) {
-                    Log.d("VadIntelligenceProcessor", "Rejected segment: Too short (${audioSamples.size} samples)")
+                    com.app.assistant.common.RedactingLogger.d("VadIntelligenceProcessor", "Rejected segment: Too short (${audioSamples.size} samples)")
                     continue
                 }
 
@@ -65,15 +64,15 @@ class VadIntelligenceProcessor(
                 val dynamicThreshold = max(ABSOLUTE_MIN_THRESHOLD, ambientNoiseFloor * SNR_MULTIPLIER)
 
                 if (rms < dynamicThreshold) {
-                    Log.d("VadIntelligenceProcessor", "Rejected segment: Low energy (RMS: $rms, Dynamic Threshold: $dynamicThreshold)")
+                    com.app.assistant.common.RedactingLogger.d("VadIntelligenceProcessor", "Rejected segment: Low energy (RMS: $rms, Dynamic Threshold: $dynamicThreshold)")
                     continue
                 }
 
-                Log.i("VadIntelligenceProcessor", "Valid speech verified. Samples: ${audioSamples.size}, RMS: $rms, Threshold: $dynamicThreshold")
+                com.app.assistant.common.RedactingLogger.i("VadIntelligenceProcessor", "Valid speech verified. Samples: ${audioSamples.size}, RMS: $rms, Threshold: $dynamicThreshold")
                 listener.onSpeechEnd(audioSamples)
             }
         } catch (e: Exception) {
-            Log.e("VadIntelligenceProcessor", "Error processing VAD acceptWaveform", e)
+            com.app.assistant.common.RedactingLogger.e("VadIntelligenceProcessor", "Error processing VAD acceptWaveform", e)
         }
     }
 
@@ -90,9 +89,9 @@ class VadIntelligenceProcessor(
         try {
             vad.clear()
             isSpeechActive = false
-            Log.d("VadIntelligenceProcessor", "VAD state cleared.")
+            com.app.assistant.common.RedactingLogger.d("VadIntelligenceProcessor", "VAD state cleared.")
         } catch (e: Exception) {
-            Log.e("VadIntelligenceProcessor", "Error clearing VAD", e)
+            com.app.assistant.common.RedactingLogger.e("VadIntelligenceProcessor", "Error clearing VAD", e)
         }
     }
 }

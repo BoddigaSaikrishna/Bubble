@@ -13,6 +13,9 @@ data class GroupEntity(
     @ColumnInfo(name = "title")
     val title: String,
 
+    @ColumnInfo(name = "title_iv", defaultValue = "")
+    val titleIv: String = "",
+
     @ColumnInfo(name = "created_at")
     val createdAt: Long
 )

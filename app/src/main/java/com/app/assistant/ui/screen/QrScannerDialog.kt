@@ -2,7 +2,6 @@ package com.app.assistant.ui.screen
 
 import android.Manifest
 import android.content.pm.PackageManager
-import android.util.Log
 import android.util.Size
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -164,7 +163,7 @@ fun ScannerCameraPreview(
                 )
 
             } catch (e: Exception) {
-                Log.e("QrScannerDialog", "CameraX UseCase binding failed", e)
+                com.app.assistant.common.RedactingLogger.e("QrScannerDialog", "CameraX UseCase binding failed", e)
             }
         }, ContextCompat.getMainExecutor(context))
 
@@ -175,7 +174,7 @@ fun ScannerCameraPreview(
                     cameraProvider.unbindAll()
                 }
             } catch (e: Exception) {
-                Log.e("QrScannerDialog", "Error unbinding CameraX", e)
+                com.app.assistant.common.RedactingLogger.e("QrScannerDialog", "Error unbinding CameraX", e)
             }
             executor.shutdown()
         }
@@ -311,7 +310,7 @@ fun ScannerCameraPreview(
                             try {
                                 uriHandler.openUri(EXPORT_KEYS_WEBSITE_URL)
                             } catch (e: Exception) {
-                                Log.e("QrScannerDialog", "Failed to open URI", e)
+                                com.app.assistant.common.RedactingLogger.e("QrScannerDialog", "Failed to open URI", e)
                             }
                         }
                         .padding(4.dp)
@@ -406,7 +405,7 @@ class QrCodeAnalyzer(
                     }
                 }
                 .addOnFailureListener { e ->
-                    Log.e("QrCodeAnalyzer", "Barcode scanning failed", e)
+                    com.app.assistant.common.RedactingLogger.e("QrCodeAnalyzer", "Barcode scanning failed", e)
                 }
                 .addOnCompleteListener {
                     imageProxy.close()

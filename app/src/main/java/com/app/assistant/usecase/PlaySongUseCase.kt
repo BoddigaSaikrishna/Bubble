@@ -86,7 +86,7 @@ class PlaySongUseCase(
                 )
             }
         } catch (e: Exception) {
-            System.err.println("Error playing song: ${e.message}")
+            com.app.assistant.common.RedactingLogger.e("PlaySongUseCase", "Error playing song: ${e.message}")
             onFailure(resourceProvider.getString("generic_error"))
         }
     }
@@ -149,7 +149,7 @@ class PlaySongUseCase(
                 }
             }
         } catch (e: Exception) {
-            System.err.println("Error parsing YouTube JSON: ${e.message}")
+            com.app.assistant.common.RedactingLogger.e("PlaySongUseCase", "Error parsing YouTube JSON: ${e.message}")
         }
         return Pair("", "")
     }

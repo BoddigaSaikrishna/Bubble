@@ -27,6 +27,7 @@ sealed class AppResult<out T> {
         BIOMETRIC_REQUIRED,
         BIOMETRIC_FAILED,
         AI_PROVIDER_ERROR,
+        INVALID_INPUT,
         INVALID_INTENT,
         UNSUPPORTED_ACTION,
         CONFIRMATION_REQUIRED,
@@ -54,12 +55,25 @@ object DefaultDispatcherProvider : DispatcherProvider {
  * Logs operational telemetry safely while redacting credentials, numbers, and raw private content.
  */
 object RedactingLogger {
-    private val keyPattern = Regex("(sk-[A-Za-z0-9_\\-]{8,}|gsk_[A-Za-z0-9_\\-]{8,}|AIza[A-Za-z0-9_\\-]{8,}|Bearer\\s+[A-Za-z0-9._\\-]{8,})")
+    private val keyPattern = Regex(
+        "(sk-[A-Za-z0-9_\\-]{8,}|gsk_[A-Za-z0-9_\\-]{8,}|AIza[A-Za-z0-9_\\-]{8,}|Bearer\\s+[A-Za-z0-9._\\-]{8,}|([?&]key=)[A-Za-z0-9_\\-]{8,}|(x-api-key\\s*[:=]\\s*)[^\\s,;]+)",
+        RegexOption.IGNORE_CASE
+    )
+    private val emailPattern = Regex("[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}")
     private val phonePattern = Regex("\\b\\+?\\d[\\d\\s\\-]{6,}\\d\\b")
 
     fun redact(raw: String): String {
         return raw
-            .replace(keyPattern, "[REDACTED_KEY]")
+            .replace(keyPattern) { match ->
+                val queryPrefix = match.groupValues.getOrNull(2).orEmpty()
+                val headerPrefix = match.groupValues.getOrNull(3).orEmpty()
+                when {
+                    queryPrefix.isNotEmpty() -> "${queryPrefix}[REDACTED_KEY]"
+                    headerPrefix.isNotEmpty() -> "${headerPrefix}[REDACTED_KEY]"
+                    else -> "[REDACTED_KEY]"
+                }
+            }
+            .replace(emailPattern, "[REDACTED_EMAIL]")
             .replace(phonePattern, "[REDACTED_PHONE]")
     }
 

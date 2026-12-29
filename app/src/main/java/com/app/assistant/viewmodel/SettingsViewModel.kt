@@ -17,7 +17,6 @@ import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import kotlinx.coroutines.Dispatchers
 import java.io.File
-import android.util.Log
 import java.io.IOException
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.common.model.RemoteModelManager
@@ -30,6 +29,10 @@ import android.content.ComponentName
 import android.provider.Settings
 import android.os.Build
 import com.app.assistant.domain.SecurityPolicyConfig
+import com.app.assistant.voice.WakeWordForegroundService
+import com.app.assistant.voice.WakeWordModelManager
+import com.app.assistant.voice.WakeWordServiceState
+import com.app.assistant.voice.WakeWordState
 
 sealed class DownloadState {
     object Idle : DownloadState()
@@ -53,6 +56,13 @@ class SettingsViewModel(
 
     private val modelManager = com.app.assistant.speech.SpeechModelManager(settingsRepository.context)
     private val ttsModelManager = com.app.assistant.tts.TtsModelManager(settingsRepository.context)
+    private val wakeWordModelManager = WakeWordModelManager(settingsRepository.context) {
+        settingsRepository.isBareWakeKeywordEnabled()
+    }
+    private val securityRuntime = com.app.assistant.security.SecurityRuntime.getInstance(settingsRepository.context)
+
+    val securityAuditEntries: StateFlow<List<com.app.assistant.domain.SecurityAuditEntry>> =
+        securityRuntime.auditLog.entries
 
     private val _modelDownloadState = MutableStateFlow<DownloadState>(DownloadState.Idle)
     val modelDownloadState: StateFlow<DownloadState> = _modelDownloadState.asStateFlow()
@@ -65,6 +75,15 @@ class SettingsViewModel(
 
     private val _isTtsModelInstalled = MutableStateFlow(ttsModelManager.isModelDownloaded())
     val isTtsModelInstalled: StateFlow<Boolean> = _isTtsModelInstalled.asStateFlow()
+
+    private val _wakeWordModelDownloadState = MutableStateFlow<DownloadState>(DownloadState.Idle)
+    val wakeWordModelDownloadState: StateFlow<DownloadState> = _wakeWordModelDownloadState.asStateFlow()
+
+    private val _isWakeWordModelInstalled = MutableStateFlow(wakeWordModelManager.isModelDownloaded())
+    val isWakeWordModelInstalled: StateFlow<Boolean> = _isWakeWordModelInstalled.asStateFlow()
+
+    private val _wakeWordValidationMessage = MutableStateFlow<String?>(null)
+    val wakeWordValidationMessage: StateFlow<String?> = _wakeWordValidationMessage.asStateFlow()
 
     private val _isTranslationEnabled = MutableStateFlow(settingsRepository.getIsTranslationEnabled())
     val isTranslationEnabled: StateFlow<Boolean> = _isTranslationEnabled.asStateFlow()
@@ -93,8 +112,63 @@ class SettingsViewModel(
     private val _isWakeWordEnabled = MutableStateFlow(settingsRepository.isWakeWordEnabled())
     val isWakeWordEnabled: StateFlow<Boolean> = _isWakeWordEnabled.asStateFlow()
 
+    private val _isBareWakeKeywordEnabled = MutableStateFlow(settingsRepository.isBareWakeKeywordEnabled())
+    val isBareWakeKeywordEnabled: StateFlow<Boolean> = _isBareWakeKeywordEnabled.asStateFlow()
+
     private val _securityPolicy = MutableStateFlow(settingsRepository.getSecurityPolicy())
     val securityPolicy: StateFlow<SecurityPolicyConfig> = _securityPolicy.asStateFlow()
+
+    private val _sharePreferencesWithAi = MutableStateFlow(settingsRepository.isSharePreferencesWithAiEnabled())
+    val sharePreferencesWithAi: StateFlow<Boolean> = _sharePreferencesWithAi.asStateFlow()
+
+    private val _ollamaUrl = MutableStateFlow(settingsRepository.getOllamaUrl())
+    val ollamaUrl: StateFlow<String> = _ollamaUrl.asStateFlow()
+
+    private val _isAutoFailoverEnabled = MutableStateFlow(settingsRepository.isAutoProviderFailoverEnabled())
+    val isAutoFailoverEnabled: StateFlow<Boolean> = _isAutoFailoverEnabled.asStateFlow()
+
+    private val _allowLocalToCloudFailover = MutableStateFlow(settingsRepository.isAllowLocalToCloudFailoverEnabled())
+    val allowLocalToCloudFailover: StateFlow<Boolean> = _allowLocalToCloudFailover.asStateFlow()
+
+    fun getConfiguredAiProviders(): List<LlmProvider> {
+        val selected = loadLlmProvider()
+        val savedOllamaUrl = settingsRepository.getOllamaUrl()
+        val savedCustomUrl = settingsRepository.getLlmCustomUrl()
+        return LlmProvider.entries.filter { candidate ->
+            val key = settingsRepository.getChatApiKey(candidate)
+                ?: if (candidate == LlmProvider.GROQ) BuildConfig.GROQ_API_KEY.takeIf { it.isNotBlank() } else null
+            val model = if (candidate == selected) {
+                settingsRepository.getLlmModel().ifBlank { candidate.defaultModel }
+            } else {
+                candidate.defaultModel
+            }
+            com.app.assistant.ai.ProviderConfigEvaluator.isProviderConfigured(
+                provider = candidate,
+                apiKey = key,
+                model = model,
+                ollamaUrl = savedOllamaUrl,
+                customUrl = savedCustomUrl
+            )
+        }
+    }
+
+    fun updateOllamaUrl(url: String) {
+        settingsRepository.setOllamaUrl(url)
+        _ollamaUrl.value = settingsRepository.getOllamaUrl()
+    }
+
+    fun updateAutoProviderFailoverEnabled(enabled: Boolean) {
+        settingsRepository.setAutoProviderFailoverEnabled(enabled)
+        _isAutoFailoverEnabled.value = enabled
+    }
+
+    fun updateAllowLocalToCloudFailoverEnabled(enabled: Boolean) {
+        settingsRepository.setAllowLocalToCloudFailoverEnabled(enabled)
+        _allowLocalToCloudFailover.value = enabled
+    }
+
+    val isNeuralPadBackendAvailable: Boolean
+        get() = securityRuntime.neuralPadEngine.isBackendAvailable
 
     private val _isVoiceProfileEnrolled = MutableStateFlow(settingsRepository.isVoiceProfileEnrolled())
     val isVoiceProfileEnrolled: StateFlow<Boolean> = _isVoiceProfileEnrolled.asStateFlow()
@@ -122,6 +196,15 @@ class SettingsViewModel(
         _isTtsModelInstalled.value = ttsDownloaded
         if (!ttsDownloaded && _ttsModelDownloadState.value !is DownloadState.Downloading) {
             _ttsModelDownloadState.value = DownloadState.Idle
+        }
+        val wakeWordDownloaded = wakeWordModelManager.isModelDownloaded()
+        _isWakeWordModelInstalled.value = wakeWordDownloaded
+        if (!wakeWordDownloaded && _wakeWordModelDownloadState.value !is DownloadState.Downloading) {
+            _wakeWordModelDownloadState.value = DownloadState.Idle
+        }
+        if (!wakeWordDownloaded && _isWakeWordEnabled.value) {
+            settingsRepository.setWakeWordEnabled(false)
+            _isWakeWordEnabled.value = false
         }
     }
 
@@ -299,6 +382,74 @@ class SettingsViewModel(
         }
     }
 
+    fun startWakeWordModelDownload() {
+        _wakeWordValidationMessage.value = null
+        viewModelScope.launch {
+            _wakeWordModelDownloadState.value = DownloadState.Downloading(0f, 0L, WakeWordModelManager.TOTAL_MODEL_BYTES)
+            wakeWordModelManager.downloadModel(
+                client = okHttpClient,
+                onProgress = { downloadedBytes, totalBytes ->
+                    val progress = if (totalBytes > 0) downloadedBytes.toFloat() / totalBytes else 0f
+                    _wakeWordModelDownloadState.value = DownloadState.Downloading(progress, downloadedBytes, totalBytes)
+                },
+                onComplete = { success, errorMsg ->
+                    viewModelScope.launch {
+                        if (success) {
+                            _wakeWordModelDownloadState.value = DownloadState.Completed
+                            _isWakeWordModelInstalled.value = true
+                            _wakeWordValidationMessage.value = "SHA-256 verified during download. Ready to enable \"Hey Bubbly\"."
+                        } else {
+                            _wakeWordModelDownloadState.value = DownloadState.Error(errorMsg ?: "Unknown download error")
+                            _isWakeWordModelInstalled.value = wakeWordModelManager.isModelDownloaded()
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    fun cancelWakeWordModelDownload() {
+        wakeWordModelManager.cancelDownload()
+        _wakeWordModelDownloadState.value = DownloadState.Idle
+    }
+
+    fun deleteWakeWordModel() {
+        settingsRepository.setWakeWordEnabled(false)
+        _isWakeWordEnabled.value = false
+        if (WakeWordServiceState.state.value != WakeWordState.STOPPED) {
+            WakeWordForegroundService.sendAction(settingsRepository.context, WakeWordForegroundService.ACTION_STOP)
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            wakeWordModelManager.deleteLocalModel()
+            _isWakeWordModelInstalled.value = false
+            _wakeWordModelDownloadState.value = DownloadState.Idle
+            _wakeWordValidationMessage.value = null
+        }
+    }
+
+    fun validateWakeWordModel() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val isValid = wakeWordModelManager.validateInstalledModel()
+            _isWakeWordModelInstalled.value = isValid
+            if (isValid) {
+                _wakeWordValidationMessage.value = "SHA-256 verified — all 4 KWS model files match."
+            } else {
+                _wakeWordValidationMessage.value = "Integrity check failed. Please delete and re-download the wake-word model."
+                if (_isWakeWordEnabled.value) {
+                    settingsRepository.setWakeWordEnabled(false)
+                    _isWakeWordEnabled.value = false
+                }
+                if (WakeWordServiceState.state.value != WakeWordState.STOPPED) {
+                    WakeWordForegroundService.sendAction(settingsRepository.context, WakeWordForegroundService.ACTION_STOP)
+                }
+            }
+        }
+    }
+
+    fun clearWakeWordValidationMessage() {
+        _wakeWordValidationMessage.value = null
+    }
+
     fun saveSettings(
         youtubeApiKey: String,
         chatApiKey: String,
@@ -409,9 +560,31 @@ class SettingsViewModel(
         _ownerDisplayName.value = settingsRepository.getOwnerDisplayName()
     }
 
-    fun updateWakeWordEnabled(enabled: Boolean) {
+    fun updateWakeWordEnabled(enabled: Boolean): Boolean {
+        if (enabled && !wakeWordModelManager.isModelDownloaded()) {
+            _isWakeWordModelInstalled.value = false
+            _wakeWordValidationMessage.value = "Download the wake-word model first before enabling \"Hey Bubbly\"."
+            settingsRepository.setWakeWordEnabled(false)
+            _isWakeWordEnabled.value = false
+            return false
+        }
         settingsRepository.setWakeWordEnabled(enabled)
         _isWakeWordEnabled.value = enabled
+        return true
+    }
+
+    fun updateBareWakeKeywordEnabled(enabled: Boolean) {
+        settingsRepository.setBareWakeKeywordEnabled(enabled)
+        _isBareWakeKeywordEnabled.value = enabled
+        if (wakeWordModelManager.isModelDownloaded()) {
+            wakeWordModelManager.ensureKeywordsFile(enabled)
+            if (WakeWordServiceState.state.value != WakeWordState.STOPPED) {
+                WakeWordForegroundService.sendAction(
+                    settingsRepository.context,
+                    WakeWordForegroundService.ACTION_RELOAD_KEYWORDS
+                )
+            }
+        }
     }
 
     fun updateSecurityPolicy(policy: SecurityPolicyConfig) {
@@ -419,20 +592,45 @@ class SettingsViewModel(
         _securityPolicy.value = settingsRepository.getSecurityPolicy()
     }
 
+    fun updateSharePreferencesWithAi(enabled: Boolean) {
+        settingsRepository.setSharePreferencesWithAiEnabled(enabled)
+        _sharePreferencesWithAi.value = enabled
+    }
+
+    fun wipeAllLocalData(
+        includeDownloadedModels: Boolean,
+        onComplete: (Boolean) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val ok = com.app.assistant.security.LocalDataWiper.wipeAll(
+                context = settingsRepository.context,
+                includeDownloadedModels = includeDownloadedModels
+            )
+            refreshSecurityState()
+            refreshModelStatus()
+            _isOnboardingCompleted.value = settingsRepository.isOnboardingCompleted()
+            _ownerDisplayName.value = settingsRepository.getOwnerDisplayName()
+            _isWakeWordEnabled.value = settingsRepository.isWakeWordEnabled()
+            _sharePreferencesWithAi.value = settingsRepository.isSharePreferencesWithAiEnabled()
+            onComplete(ok)
+        }
+    }
+
     fun refreshSecurityState() {
         _securityPolicy.value = settingsRepository.getSecurityPolicy()
+        _sharePreferencesWithAi.value = settingsRepository.isSharePreferencesWithAiEnabled()
         _isVoiceProfileEnrolled.value = settingsRepository.isVoiceProfileEnrolled()
         _voiceProfileEnrolledAt.value = settingsRepository.getVoiceProfileEnrolledAt()
         _lockoutRemainingSeconds.value = calculateLockoutRemainingSeconds()
     }
 
     fun clearVoiceProfile() {
-        settingsRepository.setVoiceProfileEnrolled(false, 0L)
-        val profileDir = File(settingsRepository.context.filesDir, "speaker_profiles")
-        if (profileDir.exists()) {
-            profileDir.deleteRecursively()
-        }
+        securityRuntime.wipeVoiceProfile()
         refreshSecurityState()
+    }
+
+    fun clearSecurityAuditLog() {
+        securityRuntime.auditLog.clear()
     }
 
     private fun calculateLockoutRemainingSeconds(): Long {
@@ -605,8 +803,8 @@ class SettingsViewModel(
             _verificationState.value = VerificationState.Verifying
             
             try {
-                val config = if (provider == LlmProvider.CUSTOM) {
-                    LlmConfig(
+                val config = when (provider) {
+                    LlmProvider.CUSTOM -> LlmConfig(
                         url = customUrl,
                         headers = parseHeadersJson(customHeaders),
                         responsePath = customResponsePath,
@@ -616,11 +814,19 @@ class SettingsViewModel(
                         userRole = customUserRole,
                         assistantRole = customAssistantRole
                     )
-                } else {
-                    provider.config
+                    LlmProvider.OLLAMA -> {
+                        val effectiveOllamaUrl = settingsRepository.getOllamaUrl().trim()
+                        if (!com.app.assistant.ai.ProviderConfigEvaluator.isValidHttpUrl(effectiveOllamaUrl)) {
+                            _verificationState.value = VerificationState.Error("Enter a valid Ollama server URL (e.g. http://10.0.2.2:11434/api/chat) first.")
+                            settingsRepository.setIsModelVerified(false)
+                            return@launch
+                        }
+                        provider.config.copy(url = effectiveOllamaUrl)
+                    }
+                    else -> provider.config
                 }
 
-                val clientToUse = if (provider == LlmProvider.CUSTOM) customConfigHttpClient else okHttpClient
+                val clientToUse = if (provider == LlmProvider.CUSTOM || provider == LlmProvider.OLLAMA) customConfigHttpClient else okHttpClient
 
                 // 1. Test Text connection
                 val isTextOk = ModelCapabilityProber.probeTextConnection(
@@ -750,7 +956,7 @@ class SettingsViewModel(
                 _downloadedTranslationLanguages.value = langs
             }
             .addOnFailureListener { e ->
-                Log.e("SettingsViewModel", "Failed to fetch downloaded translation models: ${e.message}")
+                com.app.assistant.common.RedactingLogger.e("SettingsViewModel", "Failed to fetch downloaded translation models: ${e.message}")
             }
     }
 
@@ -767,7 +973,7 @@ class SettingsViewModel(
                 onResult(true)
             }
             .addOnFailureListener { e ->
-                Log.e("SettingsViewModel", "Failed to download model for $languageCode: ${e.message}")
+                com.app.assistant.common.RedactingLogger.e("SettingsViewModel", "Failed to download model for $languageCode: ${e.message}")
                 _downloadingTranslationLanguages.value = _downloadingTranslationLanguages.value - languageCode
                 onResult(false)
             }
@@ -781,7 +987,7 @@ class SettingsViewModel(
                 refreshDownloadedTranslationModels()
             }
             .addOnFailureListener { e ->
-                Log.e("SettingsViewModel", "Failed to delete model for $languageCode: ${e.message}")
+                com.app.assistant.common.RedactingLogger.e("SettingsViewModel", "Failed to delete model for $languageCode: ${e.message}")
             }
     }
 
@@ -797,7 +1003,7 @@ class SettingsViewModel(
                         val value = field.get(null) as String
                         publicStaticFinalStringsWithNames.add(Pair(name, value))
                     } catch (e: IllegalAccessException) {
-                        e.printStackTrace()
+                        com.app.assistant.common.RedactingLogger.e("SettingsViewModel", "Unexpected error", e)
                     }
                 }
             }

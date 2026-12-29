@@ -2,7 +2,8 @@ package com.app.assistant.speech
 
 class VoiceStateMachine(
     private val isHandsFree: Boolean,
-    private val callback: StateCallback
+    private val callback: StateCallback,
+    private val timeProvider: () -> Long = { System.currentTimeMillis() }
 ) {
     interface StateCallback {
         fun onTransitionToListening()
@@ -40,17 +41,39 @@ class VoiceStateMachine(
     }
 
     @Synchronized
+    fun onError() {
+        if (state != VoiceState.IDLE) {
+            logD("State transition: $state -> IDLE (error recovery)")
+            state = VoiceState.IDLE
+            callback.onMicReady(false)
+            callback.onTransitionToIdle()
+        }
+    }
+
+    @Synchronized
+    fun resetToIdle() {
+        if (state != VoiceState.IDLE) {
+            logD("State transition: $state -> IDLE (reset)")
+            state = VoiceState.IDLE
+            callback.onMicReady(false)
+            callback.onTransitionToIdle()
+        }
+    }
+
+    @Synchronized
     fun onSpeechStartDetected() {
         when (state) {
             VoiceState.BOT_SPEAKING -> {
-                val elapsedSinceTtsStart = System.currentTimeMillis() - lastTtsStartTime
-                if (elapsedSinceTtsStart < 300) {
-                    logD("Ignoring speech start detected during echo bleed window ($elapsedSinceTtsStart ms < 300 ms).")
+                val elapsedSinceTtsStart = timeProvider() - lastTtsStartTime
+                if (elapsedSinceTtsStart < ECHO_BLEED_WINDOW_MS) {
+                    logD("Ignoring speech start detected during echo bleed window ($elapsedSinceTtsStart ms < $ECHO_BLEED_WINDOW_MS ms).")
                     return
                 }
                 logI("[Interruption] Speech detected during TTS. Stopping TTS and listening.")
-                callback.stopTtsPlayback()
+                // Transition state FIRST so any synchronous/re-entrant onTtsStateChanged(false)
+                // triggered by stopTtsPlayback() cannot race and flip state back to IDLE.
                 state = VoiceState.LISTENING
+                callback.stopTtsPlayback()
                 callback.onMicReady(true)
                 callback.onTransitionToListening()
             }
@@ -81,7 +104,7 @@ class VoiceStateMachine(
         logD("TTS state changed: isSpeaking = $isSpeaking, current state = $state")
         when {
             isSpeaking -> {
-                lastTtsStartTime = System.currentTimeMillis()
+                lastTtsStartTime = timeProvider()
                 if (state == VoiceState.PROCESSING || state == VoiceState.LISTENING) {
                     logD("State transition: $state -> BOT_SPEAKING")
                     state = VoiceState.BOT_SPEAKING
@@ -107,19 +130,21 @@ class VoiceStateMachine(
         }
     }
 
+    companion object {
+        const val ECHO_BLEED_WINDOW_MS = 300L
+    }
+
     private fun logD(msg: String) {
         try {
-            android.util.Log.d("VoiceStateMachine", msg)
+            com.app.assistant.common.RedactingLogger.d("VoiceStateMachine", msg)
         } catch (e: Throwable) {
-            println("[VoiceStateMachine] D: $msg")
         }
     }
 
     private fun logI(msg: String) {
         try {
-            android.util.Log.i("VoiceStateMachine", msg)
+            com.app.assistant.common.RedactingLogger.i("VoiceStateMachine", msg)
         } catch (e: Throwable) {
-            println("[VoiceStateMachine] I: $msg")
         }
     }
 }

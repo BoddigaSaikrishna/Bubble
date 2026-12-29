@@ -18,20 +18,25 @@ import com.app.assistant.presentation.screens.BubblyOnboardingScreen
 import com.app.assistant.presentation.screens.BubblySplashScreen
 import com.app.assistant.presentation.screens.ConversationHistoryScreen
 import com.app.assistant.presentation.screens.MainAssistantScreen
+import com.app.assistant.presentation.screens.MemoryVaultScreen
 import com.app.assistant.presentation.screens.PermissionsIntegrationsScreen
 import com.app.assistant.presentation.screens.SecuritySettingsScreen
 import com.app.assistant.presentation.screens.VoiceEnrollmentScreen
 import com.app.assistant.presentation.theme.BubblyTheme
 import com.app.assistant.viewmodel.MainViewModel
+import com.app.assistant.viewmodel.MemoryViewModel
 import com.app.assistant.viewmodel.SettingsViewModel
+import com.app.assistant.viewmodel.VoiceEnrollmentViewModel
 
 /**
- * Root Jetpack Compose navigation host connecting all 10 BUBBLY screens.
+ * Root Jetpack Compose navigation host connecting all BUBBLY screens.
  */
 @Composable
 fun BubblyAppRoot(
     mainViewModel: MainViewModel,
     settingsViewModel: SettingsViewModel,
+    voiceEnrollmentViewModel: VoiceEnrollmentViewModel,
+    memoryViewModel: MemoryViewModel,
     onToggleVisionMode: () -> Unit,
     onToggleScreenMode: () -> Unit,
     navController: NavHostController = rememberNavController()
@@ -40,9 +45,10 @@ fun BubblyAppRoot(
         val isOnboardingCompleted by settingsViewModel.isOnboardingCompleted.collectAsState()
         val ownerName by settingsViewModel.ownerDisplayName.collectAsState()
         val securityPolicy by settingsViewModel.securityPolicy.collectAsState()
+        val sharePreferencesWithAi by settingsViewModel.sharePreferencesWithAi.collectAsState()
         val isVoiceProfileEnrolled by settingsViewModel.isVoiceProfileEnrolled.collectAsState()
-        val voiceProfileEnrolledAt by settingsViewModel.voiceProfileEnrolledAt.collectAsState()
         val lockoutRemainingSeconds by settingsViewModel.lockoutRemainingSeconds.collectAsState()
+        val securityAuditEntries by settingsViewModel.securityAuditEntries.collectAsState()
         val isDefaultAssistant by settingsViewModel.isDefaultAssistant.collectAsState()
         val groups by mainViewModel.groupList.collectAsState(initial = emptyList())
         val isDeletingChat by mainViewModel.isDeletingChat.collectAsState()
@@ -118,11 +124,13 @@ fun BubblyAppRoot(
             composable(BubblyRoutes.VOICE_ENROLLMENT) {
                 VoiceEnrollmentScreen(
                     ownerDisplayName = ownerName,
-                    isVoiceProfileEnrolled = isVoiceProfileEnrolled,
-                    enrolledAtTimestamp = voiceProfileEnrolledAt,
-                    onClearVoiceProfile = { settingsViewModel.clearVoiceProfile() },
+                    voiceEnrollmentViewModel = voiceEnrollmentViewModel,
+                    onProfileStateChanged = { settingsViewModel.refreshSecurityState() },
                     onOpenSecuritySettings = { navController.navigate(BubblyRoutes.SECURITY_SETTINGS) },
-                    onBack = { navController.popBackStack() }
+                    onBack = {
+                        settingsViewModel.refreshSecurityState()
+                        navController.popBackStack()
+                    }
                 )
             }
 
@@ -144,6 +152,13 @@ fun BubblyAppRoot(
                 )
             }
 
+            composable(BubblyRoutes.MEMORY_VAULT) {
+                MemoryVaultScreen(
+                    memoryViewModel = memoryViewModel,
+                    onBack = { navController.popBackStack() }
+                )
+            }
+
             composable(BubblyRoutes.ASSISTANT_SETTINGS) {
                 AssistantSettingsScreen(
                     settingsViewModel = settingsViewModel,
@@ -152,6 +167,7 @@ fun BubblyAppRoot(
                     onOpenAiProviderConfig = { navController.navigate(BubblyRoutes.AI_PROVIDER_CONFIG) },
                     onOpenPermissionsIntegrations = { navController.navigate(BubblyRoutes.PERMISSIONS_INTEGRATIONS) },
                     onOpenConversationHistory = { navController.navigate(BubblyRoutes.CONVERSATION_HISTORY) },
+                    onOpenMemoryVault = { navController.navigate(BubblyRoutes.MEMORY_VAULT) },
                     onOpenAboutBubbly = { navController.navigate(BubblyRoutes.ABOUT_BUBBLY) },
                     onBack = { navController.popBackStack() }
                 )
@@ -162,9 +178,17 @@ fun BubblyAppRoot(
                     policy = securityPolicy,
                     isVoiceProfileEnrolled = isVoiceProfileEnrolled,
                     lockoutRemainingSeconds = lockoutRemainingSeconds,
+                    auditEntries = securityAuditEntries,
+                    sharePreferencesWithAi = sharePreferencesWithAi,
+                    neuralPadBackendAvailable = settingsViewModel.isNeuralPadBackendAvailable,
                     onUpdatePolicy = { settingsViewModel.updateSecurityPolicy(it) },
+                    onUpdateSharePreferencesWithAi = { settingsViewModel.updateSharePreferencesWithAi(it) },
                     onOpenVoiceEnrollment = { navController.navigate(BubblyRoutes.VOICE_ENROLLMENT) },
                     onClearVoiceProfile = { settingsViewModel.clearVoiceProfile() },
+                    onClearAuditLog = { settingsViewModel.clearSecurityAuditLog() },
+                    onWipeAllLocalData = { includeModels, onDone ->
+                        settingsViewModel.wipeAllLocalData(includeModels, onDone)
+                    },
                     onBack = { navController.popBackStack() }
                 )
             }

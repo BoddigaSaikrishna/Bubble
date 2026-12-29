@@ -1,6 +1,6 @@
 package com.app.assistant.llm
 
-import android.util.Log
+import com.app.assistant.common.RedactingLogger
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -140,20 +140,20 @@ object ModelCapabilityProber {
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     val errorBody = response.body?.string()
-                    Log.w("ModelCapabilityProber", "Text test failed with code: ${response.code}, body: $errorBody")
+                    RedactingLogger.w("ModelCapabilityProber", "Text test failed with code: ${response.code}, body: $errorBody")
                 } else {
-                    Log.d("ModelCapabilityProber", "Text test response code: ${response.code}")
+                    RedactingLogger.d("ModelCapabilityProber", "Text test response code: ${response.code}")
                 }
                 response.isSuccessful
             }
         } catch (e: IOException) {
-            Log.e("ModelCapabilityProber", "Text test failed with IOException: ${e.message}", e)
+            RedactingLogger.e("ModelCapabilityProber", "Text test failed with IOException: ${e.message}", e)
             if (e.message?.contains("Insecure HTTP") == true) {
                 throw e
             }
             false
         } catch (e: Exception) {
-            Log.e("ModelCapabilityProber", "Text test failed", e)
+            RedactingLogger.e("ModelCapabilityProber", "Text test failed", e)
             false
         }
     }
@@ -238,20 +238,20 @@ object ModelCapabilityProber {
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
                     val errorBody = response.body?.string()
-                    Log.w("ModelCapabilityProber", "Vision test failed with code: ${response.code}, body: $errorBody")
+                    RedactingLogger.w("ModelCapabilityProber", "Vision test failed with code: ${response.code}, body: $errorBody")
                 } else {
-                    Log.d("ModelCapabilityProber", "Vision test response code: ${response.code}")
+                    RedactingLogger.d("ModelCapabilityProber", "Vision test response code: ${response.code}")
                 }
                 response.isSuccessful
             }
         } catch (e: IOException) {
-            Log.e("ModelCapabilityProber", "Vision test failed with IOException: ${e.message}", e)
+            RedactingLogger.e("ModelCapabilityProber", "Vision test failed with IOException: ${e.message}", e)
             if (e.message?.contains("Insecure HTTP") == true) {
                 throw e
             }
             false
         } catch (e: Exception) {
-            Log.e("ModelCapabilityProber", "Vision test failed", e)
+            RedactingLogger.e("ModelCapabilityProber", "Vision test failed", e)
             false
         }
     }
@@ -305,7 +305,7 @@ object ModelCapabilityProber {
                                 requestBuilder.addHeader(k, v.replace("{{API_KEY}}", apiKey))
                             }
                         } catch (e: Exception) {
-                            Log.e("ModelCapabilityProber", "Failed to parse custom headers", e)
+                            RedactingLogger.e("ModelCapabilityProber", "Failed to parse custom headers", e)
                         }
                     }
                 }
@@ -315,20 +315,20 @@ object ModelCapabilityProber {
             val request = requestBuilder.build()
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
-                    Log.e("ModelCapabilityProber", "Model fetch response not successful: ${response.code}")
+                    RedactingLogger.e("ModelCapabilityProber", "Model fetch response not successful: ${response.code}")
                     return@withContext emptyList<String>()
                 }
                 val bodyString = response.body?.string() ?: return@withContext emptyList<String>()
                 parseModelsResponse(provider, bodyString)
             }
         } catch (e: IOException) {
-            Log.e("ModelCapabilityProber", "Failed to fetch models: ${e.message}", e)
+            RedactingLogger.e("ModelCapabilityProber", "Failed to fetch models: ${e.message}", e)
             if (e.message?.contains("Insecure HTTP") == true) {
                 throw e
             }
             emptyList()
         } catch (e: Exception) {
-            Log.e("ModelCapabilityProber", "Failed to fetch models", e)
+            RedactingLogger.e("ModelCapabilityProber", "Failed to fetch models", e)
             emptyList()
         }
     }
@@ -453,12 +453,12 @@ object ModelCapabilityProber {
                     }
                 }
             } catch (e: IOException) {
-                Log.d("ModelCapabilityProber", "OpenAI endpoint probe failed: ${e.message}")
+                RedactingLogger.d("ModelCapabilityProber", "OpenAI endpoint probe failed: ${e.message}")
                 if (e.message?.contains("Insecure HTTP") == true) {
                     throw e
                 }
             } catch (e: Exception) {
-                Log.d("ModelCapabilityProber", "OpenAI endpoint probe failed: ${e.message}")
+                RedactingLogger.d("ModelCapabilityProber", "OpenAI endpoint probe failed: ${e.message}")
             }
         }
 
@@ -500,12 +500,12 @@ object ModelCapabilityProber {
                 }
             }
         } catch (e: IOException) {
-            Log.d("ModelCapabilityProber", "Ollama endpoint probe failed: ${e.message}")
+            RedactingLogger.d("ModelCapabilityProber", "Ollama endpoint probe failed: ${e.message}")
             if (e.message?.contains("Insecure HTTP") == true) {
                 throw e
             }
         } catch (e: Exception) {
-            Log.d("ModelCapabilityProber", "Ollama endpoint probe failed: ${e.message}")
+            RedactingLogger.d("ModelCapabilityProber", "Ollama endpoint probe failed: ${e.message}")
         }
 
         null

@@ -1,6 +1,5 @@
 package com.app.assistant.translation
 
-import android.util.Log
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.common.model.RemoteModelManager
 import com.google.mlkit.nl.translate.TranslateLanguage
@@ -41,7 +40,7 @@ class TranslatorManager {
                                     }
                                 }
                             } else {
-                                Log.d("Translator", "English language model already exists. Not downloading.")
+                                com.app.assistant.common.RedactingLogger.d("Translator", "English language model already exists. Not downloading.")
                                 initializeTranslators(selectedLanguageCode)
                                 onResult(true)
                             }
@@ -49,7 +48,7 @@ class TranslatorManager {
                     }
                 } else {
                     if (!isEnglishModelDownloaded) {
-                        Log.d("Translator", "Selected model exists, downloading English model.")
+                        com.app.assistant.common.RedactingLogger.d("Translator", "Selected model exists, downloading English model.")
                         downloadLanguageModel(TranslateLanguage.ENGLISH) { successEnglish ->
                             if (!successEnglish) {
                                 onResult(false)
@@ -59,13 +58,13 @@ class TranslatorManager {
                             }
                         }
                     } else {
-                        Log.d("Translator", "Both models already exist. Not downloading.")
+                        com.app.assistant.common.RedactingLogger.d("Translator", "Both models already exist. Not downloading.")
                         initializeTranslators(selectedLanguageCode)
                         onResult(true)
                     }
                 }
             }.addOnFailureListener { e ->
-                Log.e("Translator", "Failed to get downloaded models: ${e.message}")
+                com.app.assistant.common.RedactingLogger.e("Translator", "Failed to get downloaded models: ${e.message}")
                 onResult(false)
             }
     }
@@ -103,7 +102,7 @@ class TranslatorManager {
             ?.addOnSuccessListener { translatedText ->
                 callback(translatedText)
             }?.addOnFailureListener { e ->
-                Log.e("Translator", "Translation to English failed: ${e.message}")
+                com.app.assistant.common.RedactingLogger.e("Translator", "Translation to English failed: ${e.message}")
                 callback(null)
             }
     }
@@ -118,7 +117,7 @@ class TranslatorManager {
             ?.addOnSuccessListener { translatedText ->
                 callback(translatedText)
             }?.addOnFailureListener { e ->
-                Log.e("Translator", "Translation from English failed: ${e.message}")
+                com.app.assistant.common.RedactingLogger.e("Translator", "Translation from English failed: ${e.message}")
                 callback(null)
             }
     }
@@ -133,10 +132,10 @@ class TranslatorManager {
         modelManager
             .download(languageModel, conditions)
             .addOnSuccessListener {
-                Log.d("Translator", "Language model for $languageCode downloaded successfully.")
+                com.app.assistant.common.RedactingLogger.d("Translator", "Language model for $languageCode downloaded successfully.")
                 onDownloadComplete(true)
             }.addOnFailureListener { e ->
-                Log.e("Translator", "Failed to download language model for $languageCode: ${e.message}")
+                com.app.assistant.common.RedactingLogger.e("Translator", "Failed to download language model for $languageCode: ${e.message}")
                 onDownloadComplete(false)
             }
     }
@@ -147,9 +146,9 @@ class TranslatorManager {
         modelManager
             .deleteDownloadedModel(languageModel)
             .addOnSuccessListener {
-                Log.d("Translator", "Language model for $languageCode deleted successfully.")
+                com.app.assistant.common.RedactingLogger.d("Translator", "Language model for $languageCode deleted successfully.")
             }.addOnFailureListener { e ->
-                Log.e("Translator", "Failed to delete language model for $languageCode: ${e.message}")
+                com.app.assistant.common.RedactingLogger.e("Translator", "Failed to delete language model for $languageCode: ${e.message}")
             }
     }
 

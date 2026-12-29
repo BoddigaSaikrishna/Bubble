@@ -483,7 +483,7 @@ fun ImageAttachmentBubble(
                     }
                 }
             } catch (e: Exception) {
-                e.printStackTrace()
+                com.app.assistant.common.RedactingLogger.e("ConversationItem", "Unexpected error", e)
             } finally {
                 isLoading = false
             }
@@ -650,7 +650,7 @@ fun AudioAttachmentBubble(attachment: Attachment) {
                                     }
                                 }
                             } catch (e: Exception) {
-                                e.printStackTrace()
+                                com.app.assistant.common.RedactingLogger.e("ConversationItem", "Unexpected error", e)
                             }
                         }
                     } else {

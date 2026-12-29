@@ -232,7 +232,7 @@ fun PermissionsIntegrationsScreen(
                                 color = BubblyColors.TextPrimary
                             )
                             Text(
-                                text = "Required by Android policy for \"Read my notifications\". Listener service activates in Phase 7.",
+                                text = "Required by Android policy for \"Read my notifications\". Kept in-memory only and never sent to external AI.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = BubblyColors.TextSecondary
                             )
@@ -319,6 +319,12 @@ fun PermissionsIntegrationsScreen(
                     IntegrationStatusRow("Weather Forecast", "Open-Meteo API + GMS Location (no key required)")
                     IntegrationStatusRow("Maps & Navigation", "Google Maps Intent (`google.navigation:`)")
                     IntegrationStatusRow("Alarms & Reminders", "Android Clock AlarmIntent + Local DB")
+                    IntegrationStatusRow("App Launcher", "Official PackageManager MAIN/LAUNCHER lookup")
+                    IntegrationStatusRow("SMS Compose & Send", "SmsManager (after confirmation) or Messages composer fallback")
+                    IntegrationStatusRow(
+                        "Notification Reader",
+                        if (isNotificationAccessGranted) "Enabled · local in-memory buffer only" else "Off · enable Notification Reader Access above"
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(20.dp))

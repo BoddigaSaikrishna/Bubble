@@ -19,8 +19,8 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.app.PendingIntent
-import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import com.app.assistant.R
 import android.widget.RemoteViews
 import android.util.TypedValue
@@ -40,6 +40,8 @@ object ScreenCaptureServiceHelper {
     var isMicMuted: Boolean = false
     @Volatile
     var isHandsFreeActive: Boolean = false
+    @Volatile
+    var isScreenCaptureActive: Boolean = false
 
     var onStateChanged: (() -> Unit)? = null
 }
@@ -107,7 +109,7 @@ class ScreenCaptureService : Service() {
                 startForegroundNotification()
                 startScreenCapture(resultCode, resultData)
             } else {
-                Log.e(TAG, "Invalid result code or data, stopping service")
+                com.app.assistant.common.RedactingLogger.e(TAG, "Invalid result code or data, stopping service")
                 stopSelf()
             }
         }
@@ -254,17 +256,18 @@ class ScreenCaptureService : Service() {
         try {
             val projection = mpManager.getMediaProjection(resultCode, resultData)
             mediaProjection = projection
+            ScreenCaptureServiceHelper.isScreenCaptureActive = true
 
             projection.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
-                    Log.d(TAG, "MediaProjection stopped by system/user")
+                    com.app.assistant.common.RedactingLogger.d(TAG, "MediaProjection stopped by system/user")
                     stopServiceInternal()
                 }
             }, backgroundHandler)
 
             setupCapturePipeline(projection)
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to start media projection capture", e)
+            com.app.assistant.common.RedactingLogger.e(TAG, "Failed to start media projection capture", e)
             stopServiceInternal()
         }
     }
@@ -280,7 +283,7 @@ class ScreenCaptureService : Service() {
         val targetHeight = (targetWidth * (screenHeight.toFloat() / screenWidth.toFloat())).toInt()
         val targetDensityDpi = (densityDpi * (targetWidth.toFloat() / screenWidth.toFloat())).toInt()
 
-        Log.d(TAG, "Screen size: ${screenWidth}x${screenHeight}. Scaling capture to ${targetWidth}x${targetHeight} at ${targetDensityDpi}dpi")
+        com.app.assistant.common.RedactingLogger.d(TAG, "Screen size: ${screenWidth}x${screenHeight}. Scaling capture to ${targetWidth}x${targetHeight} at ${targetDensityDpi}dpi")
 
         // Max images capacity of 2. Format: RGBA_8888.
         val reader = ImageReader.newInstance(
@@ -342,7 +345,7 @@ class ScreenCaptureService : Service() {
                 val cachedFrame = CachedFrame(jpegBytes, now)
                 VisualBufferManager.addFrame(cachedFrame)
             } catch (e: Exception) {
-                Log.e(TAG, "Error converting image frame", e)
+                com.app.assistant.common.RedactingLogger.e(TAG, "Error converting image frame", e)
                 try {
                     image?.close()
                 } catch (ex: Exception) {
@@ -365,26 +368,26 @@ class ScreenCaptureService : Service() {
     }
 
     private fun stopServiceInternal() {
-        Log.d(TAG, "Stopping ScreenCaptureService and cleaning up resources")
+        com.app.assistant.common.RedactingLogger.d(TAG, "Stopping ScreenCaptureService and cleaning up resources")
         try {
             virtualDisplay?.release()
             virtualDisplay = null
         } catch (e: Exception) {
-            Log.e(TAG, "Error releasing virtual display", e)
+            com.app.assistant.common.RedactingLogger.e(TAG, "Error releasing virtual display", e)
         }
 
         try {
             imageReader?.close()
             imageReader = null
         } catch (e: Exception) {
-            Log.e(TAG, "Error closing image reader", e)
+            com.app.assistant.common.RedactingLogger.e(TAG, "Error closing image reader", e)
         }
 
         try {
             mediaProjection?.stop()
             mediaProjection = null
         } catch (e: Exception) {
-            Log.e(TAG, "Error stopping media projection", e)
+            com.app.assistant.common.RedactingLogger.e(TAG, "Error stopping media projection", e)
         }
 
         try {
@@ -392,15 +395,16 @@ class ScreenCaptureService : Service() {
             handlerThread = null
             backgroundHandler = null
         } catch (e: Exception) {
-            Log.e(TAG, "Error quitting handler thread", e)
+            com.app.assistant.common.RedactingLogger.e(TAG, "Error quitting handler thread", e)
         }
 
         // Clear visual buffer to prevent leaks
         VisualBufferManager.clear()
 
+        ScreenCaptureServiceHelper.isScreenCaptureActive = false
         ScreenCaptureServiceHelper.onStateChanged = null
 
-        stopForeground(true)
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
         ScreenCaptureServiceHelper.onServiceStopped?.invoke()
     }

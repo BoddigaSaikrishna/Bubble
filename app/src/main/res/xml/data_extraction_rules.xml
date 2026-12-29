@@ -1,15 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
     <cloud-backup>
+        <exclude domain="sharedpref" path="app_prefs.xml" />
         <exclude domain="sharedpref" path="secure_prefs.xml" />
         <exclude domain="sharedpref" path="bubbly_security_prefs.xml" />
         <exclude domain="file" path="speaker_profiles/" />
+        <exclude domain="file" path="speaker_models/" />
+        <exclude domain="file" path="pad_models/" />
         <exclude domain="file" path="attachments/" />
         <exclude domain="database" path="conversation.db" />
+        <exclude domain="database" path="conversation.db-wal" />
+        <exclude domain="database" path="conversation.db-shm" />
     </cloud-backup>
     <device-transfer>
+        <exclude domain="sharedpref" path="app_prefs.xml" />
         <exclude domain="sharedpref" path="secure_prefs.xml" />
         <exclude domain="sharedpref" path="bubbly_security_prefs.xml" />
         <exclude domain="file" path="speaker_profiles/" />
+        <exclude domain="file" path="speaker_models/" />
+        <exclude domain="file" path="pad_models/" />
+        <exclude domain="file" path="attachments/" />
+        <exclude domain="database" path="conversation.db" />
+        <exclude domain="database" path="conversation.db-wal" />
+        <exclude domain="database" path="conversation.db-shm" />
     </device-transfer>
 </data-extraction-rules>

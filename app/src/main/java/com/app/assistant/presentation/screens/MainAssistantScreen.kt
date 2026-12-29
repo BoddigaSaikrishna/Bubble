@@ -109,12 +109,14 @@ import com.app.assistant.domain.QuickActionShortcut
 import com.app.assistant.domain.VoiceAuthBadgeState
 import com.app.assistant.model.Conversation
 import com.app.assistant.model.Group
+import com.app.assistant.presentation.components.ActionConfirmationDialog
 import com.app.assistant.presentation.components.BubblyBackground
 import com.app.assistant.presentation.components.BubblyGlassCard
 import com.app.assistant.presentation.components.BubblyMicPrivacyPill
 import com.app.assistant.presentation.components.BubblyOrb
 import com.app.assistant.presentation.components.BubblyStatusPill
 import com.app.assistant.presentation.components.QuickActionChip
+import com.app.assistant.presentation.components.SecurityAuthorizationDialog
 import com.app.assistant.presentation.theme.BubblyColors
 import com.app.assistant.ui.screen.CameraPreviewContainer
 import com.app.assistant.ui.screen.ClearChatDialog
@@ -125,6 +127,12 @@ import com.app.assistant.ui.screen.HandsFreeBar
 import com.app.assistant.ui.screen.UserInputField
 import com.app.assistant.viewmodel.MainViewModel
 import com.app.assistant.viewmodel.SettingsViewModel
+import com.app.assistant.viewmodel.cancelPendingSecurityAction
+import com.app.assistant.viewmodel.confirmPendingAction
+import com.app.assistant.viewmodel.refreshPendingChallengePhrase
+import com.app.assistant.viewmodel.requestBiometricForPendingAction
+import com.app.assistant.viewmodel.startPendingVoiceVerification
+import com.app.assistant.viewmodel.stopPendingVoiceVerificationAndEvaluate
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -174,6 +182,20 @@ fun MainAssistantScreen(
     val isVoiceEnrolled by settingsViewModel.isVoiceProfileEnrolled.collectAsState()
     val lockoutRemaining by settingsViewModel.lockoutRemainingSeconds.collectAsState()
     val ownerName by settingsViewModel.ownerDisplayName.collectAsState()
+    val activeAuthChallenge by mainViewModel.activeAuthChallenge.collectAsState()
+    val biometricPromptState by mainViewModel.biometricPromptState.collectAsState()
+    val activeConfirmationRequest by mainViewModel.activeConfirmationRequest.collectAsState()
+    val pendingAttachmentConsent by mainViewModel.pendingAttachmentConsent.collectAsState()
+
+    val securityMicPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            mainViewModel.startPendingVoiceVerification()
+        } else {
+            Toast.makeText(context, "Microphone permission is required for owner voice verification.", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val voiceAuthBadge = remember(isVoiceEnrolled, lockoutRemaining) {
         when {
@@ -422,6 +444,49 @@ fun MainAssistantScreen(
         )
     }
 
+    activeAuthChallenge?.let { challenge ->
+        SecurityAuthorizationDialog(
+            challenge = challenge,
+            biometricState = biometricPromptState,
+            onStartVoiceVerification = {
+                val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                if (hasMic) {
+                    mainViewModel.startPendingVoiceVerification()
+                } else {
+                    securityMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            },
+            onStopVoiceVerification = {
+                mainViewModel.stopPendingVoiceVerificationAndEvaluate()
+                settingsViewModel.refreshSecurityState()
+            },
+            onRefreshChallengePhrase = { mainViewModel.refreshPendingChallengePhrase() },
+            onUseBiometric = { mainViewModel.requestBiometricForPendingAction() },
+            onOpenVoiceEnrollment = onOpenVoiceEnrollment,
+            onCancel = {
+                mainViewModel.cancelPendingSecurityAction()
+                settingsViewModel.refreshSecurityState()
+            }
+        )
+    }
+
+    activeConfirmationRequest?.let { pendingRequest ->
+        ActionConfirmationDialog(
+            request = pendingRequest,
+            onConfirm = { mainViewModel.confirmPendingAction() },
+            onCancel = { mainViewModel.cancelPendingSecurityAction() }
+        )
+    }
+
+    pendingAttachmentConsent?.let { consent ->
+        AttachmentUploadConsentDialog(
+            consent = consent,
+            onConfirm = { approvedIds -> mainViewModel.resolvePendingAttachmentConsent(approvedIds) },
+            onSendTextOnly = { mainViewModel.resolvePendingAttachmentConsent(emptySet()) },
+            onCancel = { mainViewModel.cancelPendingAttachmentConsent() }
+        )
+    }
+
     BackHandler(enabled = selectedItemIndex != null || drawerState.isOpen) {
         if (drawerState.isOpen) {
             scope.launch { drawerState.close() }
@@ -429,6 +494,88 @@ fun MainAssistantScreen(
             selectedItemIndex = null
         }
     }
+}
+
+@Composable
+private fun AttachmentUploadConsentDialog(
+    consent: com.app.assistant.ai.PendingAttachmentConsent,
+    onConfirm: (Set<Long>) -> Unit,
+    onSendTextOnly: () -> Unit,
+    onCancel: () -> Unit
+) {
+    // Default deny: every attachment starts unchecked.
+    val checkedIds = remember(consent) {
+        androidx.compose.runtime.mutableStateMapOf<Long, Boolean>().apply {
+            consent.attachments.forEach { put(it.id, false) }
+        }
+    }
+    val selectedIds = checkedIds.entries.filter { it.value }.map { it.key }.toSet()
+
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onCancel,
+        containerColor = BubblyColors.DeepCard,
+        title = {
+            Text(
+                text = "Upload to ${consent.targetProviderName}?",
+                color = BubblyColors.TextPrimary
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Select which files may be decrypted and sent externally. Nothing is uploaded unless you check it.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = BubblyColors.TextSecondary
+                )
+                consent.attachments.forEach { att ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { checkedIds[att.id] = !(checkedIds[att.id] ?: false) }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        androidx.compose.material3.Checkbox(
+                            checked = checkedIds[att.id] ?: false,
+                            onCheckedChange = { checkedIds[att.id] = it }
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = att.fileName,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = BubblyColors.TextPrimary,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = att.mimeType,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = BubblyColors.TextSecondary
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            androidx.compose.material3.TextButton(
+                enabled = selectedIds.isNotEmpty(),
+                onClick = { onConfirm(selectedIds) }
+            ) {
+                Text("Upload (${selectedIds.size}) & Send", color = if (selectedIds.isNotEmpty()) BubblyColors.NeonCyan else BubblyColors.TextSecondary)
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                androidx.compose.material3.TextButton(onClick = onSendTextOnly) {
+                    Text("Text Only", color = BubblyColors.AmberWarning)
+                }
+                androidx.compose.material3.TextButton(onClick = onCancel) {
+                    Text("Cancel", color = BubblyColors.TextSecondary)
+                }
+            }
+        }
+    )
 }
 
 @Composable
@@ -673,6 +820,15 @@ private fun BubblyAssistantBody(
                                     }
                                 )
                             }
+                            if (isSpeaking) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                BubblyStatusPill(
+                                    text = "Stop Speaking",
+                                    color = BubblyColors.CrimsonAlert,
+                                    icon = Icons.Default.Stop,
+                                    modifier = Modifier.clickable { onStopSpeaking() }
+                                )
+                            }
                             Spacer(modifier = Modifier.height(12.dp))
 
                             // Welcome & Live Partial Transcript Card
@@ -758,6 +914,14 @@ private fun BubblyAssistantBody(
                                     color = statusColorFor(assistantStatus),
                                     icon = Icons.Default.Mic
                                 )
+                                if (isSpeaking) {
+                                    BubblyStatusPill(
+                                        text = "Stop Speaking",
+                                        color = BubblyColors.CrimsonAlert,
+                                        icon = Icons.Default.Stop,
+                                        modifier = Modifier.clickable { onStopSpeaking() }
+                                    )
+                                }
                                 BubblyStatusPill(
                                     text = voiceAuthBadge.title,
                                     color = if (voiceAuthBadge == VoiceAuthBadgeState.ENROLLED_READY) BubblyColors.EmeraldSuccess else BubblyColors.AmberWarning,

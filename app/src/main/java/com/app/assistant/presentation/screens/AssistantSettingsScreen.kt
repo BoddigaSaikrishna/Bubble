@@ -1,7 +1,12 @@
 package com.app.assistant.presentation.screens
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -30,6 +35,7 @@ import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Speaker
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -72,6 +78,8 @@ import com.app.assistant.ui.screen.ModelDownloadCard
 import com.app.assistant.ui.screen.QrScannerDialog
 import com.app.assistant.ui.screen.SelectableOptionCard
 import com.app.assistant.viewmodel.SettingsViewModel
+import com.app.assistant.voice.WakeWordServiceState
+import com.app.assistant.voice.WakeWordState
 import org.json.JSONObject
 
 /**
@@ -86,6 +94,7 @@ fun AssistantSettingsScreen(
     onOpenAiProviderConfig: () -> Unit,
     onOpenPermissionsIntegrations: () -> Unit,
     onOpenConversationHistory: () -> Unit,
+    onOpenMemoryVault: () -> Unit = {},
     onOpenAboutBubbly: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -95,6 +104,7 @@ fun AssistantSettingsScreen(
     val ownerNameState by settingsViewModel.ownerDisplayName.collectAsState()
     var ownerNameInput by rememberSaveable(ownerNameState) { mutableStateOf(ownerNameState) }
     val isWakeWordEnabled by settingsViewModel.isWakeWordEnabled.collectAsState()
+    val isBareWakeKeywordEnabled by settingsViewModel.isBareWakeKeywordEnabled.collectAsState()
     val isVoiceEnrolled by settingsViewModel.isVoiceProfileEnrolled.collectAsState()
     val isDefaultAssistant by settingsViewModel.isDefaultAssistant.collectAsState()
 
@@ -102,6 +112,33 @@ fun AssistantSettingsScreen(
     val modelDownloadState by settingsViewModel.modelDownloadState.collectAsState()
     val isTtsInstalled by settingsViewModel.isTtsModelInstalled.collectAsState()
     val ttsDownloadState by settingsViewModel.ttsModelDownloadState.collectAsState()
+
+    val isWakeWordModelInstalled by settingsViewModel.isWakeWordModelInstalled.collectAsState()
+    val wakeWordDownloadState by settingsViewModel.wakeWordModelDownloadState.collectAsState()
+    val wakeWordValidationMessage by settingsViewModel.wakeWordValidationMessage.collectAsState()
+    val wakeWordRuntimeState by WakeWordServiceState.state.collectAsState()
+    val wakeWordLastError by WakeWordServiceState.lastError.collectAsState()
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            if (!settingsViewModel.updateWakeWordEnabled(true)) {
+                Toast.makeText(
+                    context,
+                    "Download the wake-word model first before enabling \"Hey Bubbly\".",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        } else {
+            settingsViewModel.updateWakeWordEnabled(false)
+            Toast.makeText(
+                context,
+                "Microphone permission is required for \"Hey Bubbly\" wake word.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
 
     var sttMode by rememberSaveable { mutableStateOf(settingsViewModel.loadSttMode()) }
     var ttsMode by rememberSaveable { mutableStateOf(settingsViewModel.loadTtsMode()) }
@@ -189,6 +226,13 @@ fun AssistantSettingsScreen(
                         onClick = onOpenConversationHistory
                     )
                     SettingsNavTile(
+                        title = "Memory & Reminders",
+                        subtitle = "View, edit, or delete encrypted local facts, tasks & top commands",
+                        icon = Icons.Default.RecordVoiceOver,
+                        accent = BubblyColors.EmeraldSuccess,
+                        onClick = onOpenMemoryVault
+                    )
+                    SettingsNavTile(
                         title = "About BUBBLY",
                         subtitle = "Architecture, security guarantees & on-device ML stack",
                         icon = Icons.Default.Info,
@@ -239,18 +283,136 @@ fun AssistantSettingsScreen(
                                 color = BubblyColors.TextPrimary
                             )
                             Text(
-                                text = "Foreground keyword spotting service activates in Phase 3; manual & hands-free VAD are active now.",
+                                text = if (isWakeWordModelInstalled) {
+                                    "On-device Sherpa-ONNX keyword spotting ready."
+                                } else {
+                                    "Install the validated KWS model below to enable \"Hey Bubbly\"."
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = BubblyColors.TextSecondary
                             )
                         }
                         Switch(
                             checked = isWakeWordEnabled,
-                            onCheckedChange = { settingsViewModel.updateWakeWordEnabled(it) },
+                            enabled = isWakeWordModelInstalled || isWakeWordEnabled,
+                            onCheckedChange = { wantEnabled ->
+                                if (!wantEnabled) {
+                                    settingsViewModel.updateWakeWordEnabled(false)
+                                } else {
+                                    val hasMic = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.RECORD_AUDIO
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (hasMic) {
+                                        if (!settingsViewModel.updateWakeWordEnabled(true)) {
+                                            Toast.makeText(
+                                                context,
+                                                "Download the wake-word model first.",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    } else {
+                                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                    }
+                                }
+                            },
                             colors = SwitchDefaults.colors(
                                 checkedThumbColor = BubblyColors.SpaceBlack,
                                 checkedTrackColor = BubblyColors.NeonCyan
                             )
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    val wwPillColor = when (wakeWordRuntimeState) {
+                        WakeWordState.LISTENING -> BubblyColors.EmeraldSuccess
+                        WakeWordState.STARTING, WakeWordState.TRIGGERED -> BubblyColors.NeonCyan
+                        WakeWordState.PAUSED_FOR_COMMAND, WakeWordState.MUTED, WakeWordState.MODEL_MISSING -> BubblyColors.AmberWarning
+                        WakeWordState.PERMISSION_DENIED, WakeWordState.ERROR -> BubblyColors.CrimsonAlert
+                        WakeWordState.STOPPED -> BubblyColors.TextSecondary
+                    }
+                    BubblyStatusPill(
+                        text = wakeWordRuntimeState.label,
+                        color = wwPillColor,
+                        icon = Icons.Default.Hearing
+                    )
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Shows a persistent notification with Mute and Stop controls; audio is never saved. Wake word only opens command capture — it is not owner speaker authentication.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = BubblyColors.TextSecondary
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Also trigger on bare \"Bubbly\"",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = BubblyColors.TextPrimary
+                            )
+                            Text(
+                                text = "Off by default to reduce false wakes during casual speech.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = BubblyColors.TextSecondary
+                            )
+                        }
+                        Switch(
+                            checked = isBareWakeKeywordEnabled,
+                            onCheckedChange = { settingsViewModel.updateBareWakeKeywordEnabled(it) },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = BubblyColors.SpaceBlack,
+                                checkedTrackColor = BubblyColors.NeonCyan
+                            )
+                        )
+                    }
+
+                    if (!wakeWordLastError.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = wakeWordLastError.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = BubblyColors.CrimsonAlert
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    ModelDownloadCard(
+                        title = "Sherpa-ONNX GigaSpeech KWS INT8 (~6.0 MB)",
+                        description = "Apache 2.0 on-device KeywordSpotter (SHA-256 verified) with official GitHub archive fallback for \"Hey Bubbly\" and \"Hi Bubbly\".",
+                        isInstalled = isWakeWordModelInstalled,
+                        downloadState = wakeWordDownloadState,
+                        onDownload = { settingsViewModel.startWakeWordModelDownload() },
+                        onDelete = { settingsViewModel.deleteWakeWordModel() },
+                        onCancel = { settingsViewModel.cancelWakeWordModelDownload() },
+                        onClear = { settingsViewModel.deleteWakeWordModel() },
+                        onRetry = { settingsViewModel.startWakeWordModelDownload() },
+                        installedText = "Installed & Verified (~6.0 MB)",
+                        notDownloadedText = "Status: Not Downloaded",
+                        deleteButtonText = "Delete",
+                        downloadButtonText = "Download"
+                    )
+
+                    if (isWakeWordModelInstalled) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        BubblySecondaryButton(
+                            text = "Verify SHA-256",
+                            icon = Icons.Default.VerifiedUser,
+                            onClick = { settingsViewModel.validateWakeWordModel() },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    if (!wakeWordValidationMessage.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = wakeWordValidationMessage.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isWakeWordModelInstalled) BubblyColors.EmeraldSuccess else BubblyColors.CrimsonAlert
                         )
                     }
                 }

@@ -7,7 +7,7 @@ import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
-import android.util.Log
+import com.app.assistant.common.RedactingLogger
 import com.app.assistant.config.SpeechConfig
 import com.app.assistant.repository.SettingsRepository
 import kotlinx.coroutines.*
@@ -65,7 +65,7 @@ class GoogleTtsApiManager(
     )
 
     init {
-        Log.i("GoogleTtsApiManager", "[GoogleTTS] Initialized")
+        RedactingLogger.i("GoogleTtsApiManager", "[GoogleTTS] Initialized")
         startProcessing()
     }
 
@@ -95,7 +95,7 @@ class GoogleTtsApiManager(
                         stream.rawDataChannel.close()
                         streamChannel.send(stream)
                     } catch (e: Exception) {
-                        Log.e("GoogleTtsApiManager", "Error fetching Google TTS for sentence: $cleaned", e)
+                        RedactingLogger.e("GoogleTtsApiManager", "Error fetching Google TTS for sentence (len=${cleaned.length})", e)
                         stream.rawDataChannel.close()
                     }
                     
@@ -268,7 +268,7 @@ class GoogleTtsApiManager(
                 }
 
             } catch (e: Exception) {
-                Log.e("GoogleTtsApiManager", "Error decoding/playing stream", e)
+                RedactingLogger.e("GoogleTtsApiManager", "Error decoding/playing stream", e)
             } finally {
                 try {
                     audioTrack.stop()
@@ -340,7 +340,7 @@ class GoogleTtsApiManager(
                     }
                 }
             } catch (e: Exception) {
-                Log.e("GoogleTtsApiManager", "Error parsing MP3 frames", e)
+                RedactingLogger.e("GoogleTtsApiManager", "Error parsing MP3 frames", e)
             } finally {
                 stream.frameChannel.close()
             }
@@ -452,7 +452,7 @@ class GoogleTtsApiManager(
     }
 
     private fun stopPlaybackOnly() {
-        Log.i("GoogleTtsApiManager", "[GoogleTTS] Playback stopped/cleared")
+        RedactingLogger.i("GoogleTtsApiManager", "[GoogleTTS] Playback stopped/cleared")
         while (!speechQueue.isEmpty) {
             speechQueue.tryReceive()
         }
@@ -481,7 +481,7 @@ class GoogleTtsApiManager(
     }
 
     override fun shutdown() {
-        Log.i("GoogleTtsApiManager", "[GoogleTTS] Shutdown")
+        RedactingLogger.i("GoogleTtsApiManager", "[GoogleTTS] Shutdown")
         job.cancel()
         ttsDispatcher.close()
     }

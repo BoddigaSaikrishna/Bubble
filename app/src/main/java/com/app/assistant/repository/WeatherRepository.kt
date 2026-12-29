@@ -2,7 +2,7 @@ package com.app.assistant.repository
 
 import android.content.Context
 import android.location.Geocoder
-import android.util.Log
+import com.app.assistant.common.RedactingLogger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -84,8 +84,8 @@ class WeatherRepository(
                     call: Call,
                     e: IOException,
                 ) {
-                    Log.e("WeatherRepository", "Request failed: $e")
-                    deferredResult.completeExceptionally(e)
+                    RedactingLogger.e("WeatherRepository", "Geocoding request failed", e)
+                    deferredResult.complete(null)
                 }
 
                 override fun onResponse(
@@ -96,8 +96,8 @@ class WeatherRepository(
                         val body = response.body?.string() ?: ""
                         deferredResult.complete(extractCoordinates(body, cityName))
                     } else {
-                        Log.e("WeatherRepository", "Request unsuccessful: ${response.code}")
-                        deferredResult.cancel()
+                        RedactingLogger.e("WeatherRepository", "Geocoding request unsuccessful: ${response.code}")
+                        deferredResult.complete(null)
                     }
                 }
             },
@@ -119,7 +119,7 @@ class WeatherRepository(
             val matchedResult = results.find { it.name.equals(cityName, ignoreCase = true) } ?: results[0]
             return Pair(matchedResult.latitude, matchedResult.longitude)
         } catch (e: Exception) {
-            Log.d("extractCoordinates Exception", e.message ?: "")
+            RedactingLogger.d("WeatherRepository", "extractCoordinates failed: ${e.message ?: ""}")
         }
         return null
     }
@@ -137,7 +137,7 @@ class WeatherRepository(
                 null
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            com.app.assistant.common.RedactingLogger.e("WeatherRepository", "Unexpected error", e)
             null
         }
     }
@@ -172,7 +172,7 @@ class WeatherRepository(
                     call: Call,
                     e: IOException,
                 ) {
-                    Log.e("WeatherRepository", "Weather data request failed: $e")
+                    RedactingLogger.e("WeatherRepository", "Weather data request failed", e)
                     deferredResult.complete(null)
                 }
 
@@ -184,7 +184,7 @@ class WeatherRepository(
                         val body = response.body?.string() ?: ""
                         deferredResult.complete(body)
                     } else {
-                        Log.e("WeatherRepository", "Weather data request unsuccessful: ${response.code}")
+                        RedactingLogger.e("WeatherRepository", "Weather data request unsuccessful: ${response.code}")
                         deferredResult.complete(null)
                     }
                 }

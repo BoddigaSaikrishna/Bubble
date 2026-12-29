@@ -26,6 +26,11 @@ sealed class UIEvent {
 
     object StartSpeechRecognition : UIEvent()
 
+    data class RestartCommandListening(
+        val fromWakePhrase: Boolean = true,
+        val delayMs: Long = 250L
+    ) : UIEvent()
+
     object StopSpeechRecognition : UIEvent()
 
     data class GetLocationForWeather(
@@ -38,5 +43,13 @@ sealed class UIEvent {
 
     data class ResolveLocationSettings(
         val exception: ResolvableApiException,
+    ) : UIEvent()
+
+    data class RequestBiometricAuth(
+        val title: String,
+        val subtitle: String,
+        val description: String,
+        val requireStrongOnly: Boolean = false,
+        val allowDeviceCredential: Boolean = true,
     ) : UIEvent()
 }

@@ -113,7 +113,7 @@ fun imageProxyToRotatedJpeg(imageProxy: ImageProxy): ByteArray? {
         rotatedBitmap.recycle()
         return rotatedOut.toByteArray()
     } catch (e: Exception) {
-        android.util.Log.e("VisualBufferManager", "Error converting ImageProxy to rotated JPEG", e)
+        com.app.assistant.common.RedactingLogger.e("VisualBufferManager", "Error converting ImageProxy to rotated JPEG", e)
         return null
     }
 }

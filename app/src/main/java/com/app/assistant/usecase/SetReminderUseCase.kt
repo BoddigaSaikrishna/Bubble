@@ -30,7 +30,7 @@ class SetReminderUseCase(private val resourceProvider: ResourceProvider) {
                 onSuccess(action)
             }
         } catch (e: Exception) {
-            System.err.println("Error setting reminder: ${e.message}")
+            com.app.assistant.common.RedactingLogger.e("SetReminderUseCase", "Error setting reminder: ${e.message}")
             onFailure(resourceProvider.getString("generic_error"))
         }
     }

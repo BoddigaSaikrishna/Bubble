@@ -26,9 +26,12 @@ class MainViewModelFactory(
 ) : ViewModelProvider.Factory {
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
         if (modelClass.isAssignableFrom(MainViewModel::class.java)) {
-            val settingsRepo = SettingsRepository(application)
+            val settingsRepo = SettingsRepository.getInstance(application)
             val contactsRepo = ContactsRepository(application)
             val dbRepo = DynamicConversationRepository(application)
+            val memoryRepo = com.app.assistant.repository.LocalMemoryRepository(
+                com.app.assistant.db.AppDatabase.getDatabase(application).memoryDao()
+            )
             
             val okHttpClient = okHttpClient
             val customConfigHttpClient = customConfigHttpClient
@@ -39,13 +42,21 @@ class MainViewModelFactory(
             val resourceProvider = AndroidResourceProvider(application)
 
             val getAiResponseUseCase = GetAiResponseUseCase(settingsRepo, okHttpClient, customConfigHttpClient)
+            val aiOrchestrator = com.app.assistant.ai.AiOrchestrator(
+                com.app.assistant.ai.UseCaseAiTextProvider(getAiResponseUseCase)
+            )
             val callContactUseCase = CallContactUseCase(permissionChecker, contactsRepo)
             val playSongUseCase = PlaySongUseCase(resourceProvider, settingsRepo, okHttpClient)
             val navigateUseCase = NavigateUseCase(resourceProvider)
             val getWeatherUseCase = GetWeatherUseCase(permissionChecker, weatherRepo, getAiResponseUseCase)
             val setAlarmUseCase = SetAlarmUseCase(resourceProvider)
             val setReminderUseCase = SetReminderUseCase(resourceProvider)
-            val processChatCommandUseCase = ProcessChatCommandUseCase(getAiResponseUseCase, settingsRepo)
+            val processChatCommandUseCase = ProcessChatCommandUseCase(
+                getAiResponseUseCase = getAiResponseUseCase,
+                settingsRepository = settingsRepo,
+                aiOrchestrator = aiOrchestrator,
+                localMemoryRepository = memoryRepo
+            )
 
             @Suppress("UNCHECKED_CAST")
             return MainViewModel(
@@ -59,7 +70,10 @@ class MainViewModelFactory(
                 getWeatherUseCase,
                 setAlarmUseCase,
                 setReminderUseCase,
-                processChatCommandUseCase
+                processChatCommandUseCase,
+                contactsRepo,
+                memoryRepo,
+                aiOrchestrator
             ) as T
         }
         throw IllegalArgumentException("Unknown ViewModel class")
@@ -68,9 +82,10 @@ class MainViewModelFactory(
     companion object {
         val okHttpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
-                .connectTimeout(60, TimeUnit.SECONDS)
-                .readTimeout(60, TimeUnit.SECONDS)
-                .writeTimeout(60, TimeUnit.SECONDS)
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .writeTimeout(20, TimeUnit.SECONDS)
+                .callTimeout(45, TimeUnit.SECONDS)
                 .connectionSpecs(listOf(ConnectionSpec.MODERN_TLS, ConnectionSpec.COMPATIBLE_TLS))
                 .followSslRedirects(false)
                 .build()

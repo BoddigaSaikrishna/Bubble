@@ -3,108 +3,173 @@ package com.app.assistant.db
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import com.app.assistant.common.RedactingLogger
 import java.security.KeyStore
-import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.SecretKeySpec
+
+/**
+ * Pure-JVM AES-256-GCM core shared by [EncryptionUtil] and JVM regression tests.
+ *
+ * Security invariant:
+ * - Encryption ALWAYS calls `cipher.init(Cipher.ENCRYPT_MODE, secretKey)` with NO caller-supplied
+ *   IV so Android Keystore (`setRandomizedEncryptionRequired(true)`) generates a fresh nonce
+ *   and exposes it via `cipher.iv`.
+ * - Decryption restores the persisted IV via [GCMParameterSpec] (128-bit authentication tag).
+ */
+internal object AesGcmCipherCore {
+    const val TRANSFORMATION = "AES/GCM/NoPadding"
+    const val TAG_LENGTH_BIT = 128
+    const val FALLBACK_UNAVAILABLE = "[Encrypted content unavailable]"
+
+    fun encryptString(
+        input: String,
+        secretKey: SecretKey,
+        encodeBase64: (ByteArray) -> String
+    ): Pair<String, String> {
+        if (input.isEmpty()) return Pair("", "")
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+        val generatedIv = cipher.iv
+        require(generatedIv != null && generatedIv.size in 12..16) {
+            "Cipher provider did not generate a valid GCM IV."
+        }
+        val encryptedBytes = cipher.doFinal(input.toByteArray(Charsets.UTF_8))
+        return Pair(encodeBase64(encryptedBytes), encodeBase64(generatedIv))
+    }
+
+    fun decryptString(
+        encryptedInput: String,
+        ivString: String,
+        secretKey: SecretKey,
+        decodeBase64: (String) -> ByteArray
+    ): String {
+        if (encryptedInput.isEmpty() || ivString.isEmpty()) return encryptedInput
+        val iv = decodeBase64(ivString)
+        require(iv.size in 12..16) { "Stored GCM IV length is invalid." }
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(TAG_LENGTH_BIT, iv))
+        val encryptedBytes = decodeBase64(encryptedInput)
+        val decryptedBytes = cipher.doFinal(encryptedBytes)
+        return String(decryptedBytes, Charsets.UTF_8)
+    }
+
+    fun encryptBytes(
+        inputBytes: ByteArray,
+        secretKey: SecretKey,
+        encodeBase64: (ByteArray) -> String
+    ): Pair<ByteArray, String> {
+        if (inputBytes.isEmpty()) return Pair(ByteArray(0), "")
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+        val generatedIv = cipher.iv
+        require(generatedIv != null && generatedIv.size in 12..16) {
+            "Cipher provider did not generate a valid GCM IV."
+        }
+        val encryptedBytes = cipher.doFinal(inputBytes)
+        return Pair(encryptedBytes, encodeBase64(generatedIv))
+    }
+
+    fun decryptBytes(
+        encryptedBytes: ByteArray,
+        ivString: String,
+        secretKey: SecretKey,
+        decodeBase64: (String) -> ByteArray
+    ): ByteArray {
+        if (encryptedBytes.isEmpty() || ivString.isEmpty()) {
+            throw SecurityException("Cannot decrypt empty payload or missing IV.")
+        }
+        val iv = decodeBase64(ivString)
+        if (iv.size !in 12..16) {
+            throw SecurityException("Stored GCM IV length is invalid.")
+        }
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(TAG_LENGTH_BIT, iv))
+        return cipher.doFinal(encryptedBytes)
+    }
+}
 
 object EncryptionUtil {
+    private const val TAG = "EncryptionUtil"
     private const val KEY_SIZE = 256
-    private const val IV_SIZE = 12 // Recommended size for GCM is 12 bytes
-    private const val ALGORITHM = "AES"
-    private const val TRANSFORMATION = "AES/GCM/NoPadding"
-    private const val TAG_LENGTH_BIT = 128
     private const val KEY_ALIAS = "com.app.assistant.database_key"
     private const val ANDROID_KEY_STORE = "AndroidKeyStore"
 
-    // Retrieve or generate a secure key persisted in Android Keystore
+    private val encodeB64: (ByteArray) -> String = { bytes ->
+        Base64.encodeToString(bytes, Base64.DEFAULT).trim()
+    }
+    private val decodeB64: (String) -> ByteArray = { encoded ->
+        Base64.decode(encoded, Base64.DEFAULT)
+    }
+
+    // Retrieve or generate a persistent AES-256-GCM key in Android Keystore
     private val secretKey: SecretKey by lazy {
         getOrCreateSecretKey()
     }
 
-    // Generates a new random initialization vector (IV)
-    fun generateIV(): String {
-        val secureRandom = SecureRandom()
-        val iv = ByteArray(IV_SIZE)
-        secureRandom.nextBytes(iv)
-        return Base64.encodeToString(iv, Base64.DEFAULT).trim()
-    }
-
-    // Encrypt a string and return encrypted text and IV
-    fun encrypt(
-        input: String,
-        ivString: String,
-    ): Pair<String, String> {
-        if (input.isEmpty()) return Pair("", ivString)
+    /**
+     * Encrypts a string using Android Keystore with a provider-generated GCM IV.
+     * Returns `(ciphertextBase64, generatedIvBase64)`. Fails closed; never stores plaintext.
+     */
+    fun encrypt(input: String): Pair<String, String> {
+        if (input.isEmpty()) return Pair("", "")
         return try {
-            val iv = Base64.decode(ivString, Base64.DEFAULT)
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            val spec = GCMParameterSpec(TAG_LENGTH_BIT, iv)
-            cipher.init(Cipher.ENCRYPT_MODE, secretKey, spec)
-
-            val encryptedBytes = cipher.doFinal(input.toByteArray(Charsets.UTF_8))
-            val encryptedText = Base64.encodeToString(encryptedBytes, Base64.DEFAULT).trim()
-            Pair(encryptedText, ivString)
+            AesGcmCipherCore.encryptString(input, secretKey, encodeB64)
         } catch (e: Exception) {
-            // Safe fallback to original text if encryption fails (to ensure no data loss)
-            Pair(input, ivString)
+            RedactingLogger.e(TAG, "Encryption failed; refusing plaintext fallback", e)
+            throw SecurityException("Local encryption failed; refusing to store plaintext.", e)
         }
     }
 
-    // Decrypt an encrypted string using IV
+    /**
+     * Decrypts a previously encrypted string using its stored IV.
+     * Compatible with both provider-generated IVs and legacy rows encrypted with a valid 12-byte IV.
+     */
     fun decrypt(
         encryptedInput: String,
         ivString: String,
     ): String {
         if (encryptedInput.isEmpty() || ivString.isEmpty()) return encryptedInput
         return try {
-            val iv = Base64.decode(ivString, Base64.DEFAULT)
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            val spec = GCMParameterSpec(TAG_LENGTH_BIT, iv)
-            cipher.init(Cipher.DECRYPT_MODE, secretKey, spec)
-
-            val encryptedBytes = Base64.decode(encryptedInput, Base64.DEFAULT)
-            val decryptedBytes = cipher.doFinal(encryptedBytes)
-            String(decryptedBytes, Charsets.UTF_8)
+            AesGcmCipherCore.decryptString(encryptedInput, ivString, secretKey, decodeB64)
         } catch (e: Exception) {
-            // Safe fallback to raw database value if decryption fails (e.g. for existing plaintext entries)
-            encryptedInput
+            RedactingLogger.w(TAG, "Decryption failed for stored entry", e)
+            AesGcmCipherCore.FALLBACK_UNAVAILABLE
         }
     }
 
-    // Encrypt a file byte array using IV
-    fun encryptFile(inputBytes: ByteArray, ivString: String): ByteArray {
-        if (inputBytes.isEmpty()) return ByteArray(0)
+    /**
+     * Encrypts raw file bytes using Android Keystore with a provider-generated GCM IV.
+     * Returns `(ciphertextBytes, generatedIvBase64)`. Fails closed; never writes plaintext.
+     */
+    fun encryptFile(inputBytes: ByteArray): Pair<ByteArray, String> {
+        if (inputBytes.isEmpty()) return Pair(ByteArray(0), "")
         return try {
-            val iv = Base64.decode(ivString, Base64.DEFAULT)
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            val spec = GCMParameterSpec(TAG_LENGTH_BIT, iv)
-            cipher.init(Cipher.ENCRYPT_MODE, secretKey, spec)
-            cipher.doFinal(inputBytes)
+            AesGcmCipherCore.encryptBytes(inputBytes, secretKey, encodeB64)
         } catch (e: Exception) {
-            inputBytes
+            RedactingLogger.e(TAG, "File encryption failed; refusing plaintext fallback", e)
+            throw SecurityException("Local file encryption failed; refusing to write plaintext.", e)
         }
     }
 
-    // Decrypt a file byte array using IV
+    /**
+     * Decrypts a file byte array using its stored IV (fails closed on corrupted/invalid ciphertext).
+     */
     fun decryptFile(encryptedBytes: ByteArray, ivString: String): ByteArray {
-        if (encryptedBytes.isEmpty() || ivString.isEmpty()) return encryptedBytes
         return try {
-            val iv = Base64.decode(ivString, Base64.DEFAULT)
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            val spec = GCMParameterSpec(TAG_LENGTH_BIT, iv)
-            cipher.init(Cipher.DECRYPT_MODE, secretKey, spec)
-            cipher.doFinal(encryptedBytes)
+            AesGcmCipherCore.decryptBytes(encryptedBytes, ivString, secretKey, decodeB64)
+        } catch (e: SecurityException) {
+            RedactingLogger.e(TAG, "File decryption rejected", e)
+            throw e
         } catch (e: Exception) {
-            encryptedBytes
+            RedactingLogger.e(TAG, "File decryption failed", e)
+            throw SecurityException("Failed to decrypt local attachment.", e)
         }
     }
 
-
-    // Retrieve or create a persistent AES key in Android KeyStore
+    // Retrieve or create a persistent AES-256-GCM key in Android KeyStore (no insecure fallback)
     private fun getOrCreateSecretKey(): SecretKey {
         return try {
             val keyStore = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
@@ -130,29 +195,8 @@ object EncryptionUtil {
             keyGenerator.init(spec)
             keyGenerator.generateKey()
         } catch (e: Exception) {
-            // In-memory key fallback if Android KeyStore is unavailable (e.g., local unit tests)
-            generateFallbackSecretKey()
+            RedactingLogger.e(TAG, "Android Keystore unavailable; refusing insecure fallback key", e)
+            throw SecurityException("Android Keystore unavailable; cannot initialize encryption key.", e)
         }
-    }
-
-    // Fallback key generator
-    private fun generateFallbackSecretKey(): SecretKey {
-        val keyGenerator = KeyGenerator.getInstance(ALGORITHM)
-        keyGenerator.init(KEY_SIZE, SecureRandom())
-        return keyGenerator.generateKey()
-    }
-
-    // Save and restore secret key as Base64 (kept for helper/debugging purposes)
-    fun getSecretKeyAsString(): String {
-        return try {
-            Base64.encodeToString(secretKey.encoded, Base64.DEFAULT).trim()
-        } catch (e: Exception) {
-            ""
-        }
-    }
-
-    fun restoreSecretKeyFromString(keyString: String): SecretKey {
-        val decodedKey = Base64.decode(keyString, Base64.DEFAULT)
-        return SecretKeySpec(decodedKey, 0, decodedKey.size, ALGORITHM)
     }
 }

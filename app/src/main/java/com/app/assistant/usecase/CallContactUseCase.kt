@@ -34,7 +34,7 @@ class CallContactUseCase(
                 onIntentTriggered(callAction)
                 onSuccess(bestMatch.name, URI("tel:${bestMatch.phoneNumber.replace(" ", "")}"))
             } catch (e: Exception) {
-                System.err.println("Error making call: ${e.message}")
+                com.app.assistant.common.RedactingLogger.e("CallContactUseCase", "Error making call: ${e.message}")
                 onFailure("Sorry, failed to make call. Please try again.")
             }
         } else {

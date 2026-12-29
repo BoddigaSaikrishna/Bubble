@@ -22,8 +22,13 @@ class DynamicConversationRepository(
 
     private suspend fun startNewChat(msg: String): Long {
         return withContext(Dispatchers.IO) {
-            val title = generateChatTitle(msg)
-            val group = GroupEntity(title = title, createdAt = System.nanoTime())
+            val plainTitle = generateChatTitle(msg)
+            val (encryptedTitle, titleIv) = EncryptionUtil.encrypt(plainTitle)
+            val group = GroupEntity(
+                title = encryptedTitle,
+                titleIv = titleIv,
+                createdAt = System.nanoTime()
+            )
             currentGroupId = dao.insertGroup(group)
             currentGroupId
         }
@@ -43,8 +48,7 @@ class DynamicConversationRepository(
                     currentGroupId = startNewChat(conversation.text)
                 }
 
-                val iv = EncryptionUtil.generateIV()
-                val (encryptedText, _) = EncryptionUtil.encrypt(conversation.text, iv)
+                val (encryptedText, iv) = EncryptionUtil.encrypt(conversation.text)
 
                 val messageEntity = MessageEntity(
                     id = conversation.id,
@@ -85,7 +89,7 @@ class DynamicConversationRepository(
                             file.delete()
                         }
                     } catch (e: Exception) {
-                        e.printStackTrace()
+                        com.app.assistant.common.RedactingLogger.e("DynamicConversationRepository", "Unexpected error", e)
                     }
                 }
                 dao.deleteAttachmentsForMessage(id)
@@ -100,8 +104,7 @@ class DynamicConversationRepository(
     ) {
         writeMutex.withLock {
             withContext(Dispatchers.IO) {
-                val iv = EncryptionUtil.generateIV()
-                val (encryptedText, _) = EncryptionUtil.encrypt(newConversation.text, iv)
+                val (encryptedText, iv) = EncryptionUtil.encrypt(newConversation.text)
 
                 val messageEntity = MessageEntity(
                     id = newConversation.id,
@@ -144,7 +147,7 @@ class DynamicConversationRepository(
                                 file.delete()
                             }
                         } catch (e: Exception) {
-                            e.printStackTrace()
+                            com.app.assistant.common.RedactingLogger.e("DynamicConversationRepository", "Unexpected error", e)
                         }
                     }
                     dao.deleteAttachmentsForMessage(conversation.id)
@@ -168,7 +171,7 @@ class DynamicConversationRepository(
                             file.delete()
                         }
                     } catch (e: Exception) {
-                        e.printStackTrace()
+                        com.app.assistant.common.RedactingLogger.e("DynamicConversationRepository", "Unexpected error", e)
                     }
                 }
                 dao.deleteAttachmentsForGroup(groupId)
@@ -181,7 +184,13 @@ class DynamicConversationRepository(
     suspend fun loadAllGroups(): MutableList<Group> {
         return withContext(Dispatchers.IO) {
             dao.getAllGroups().map { entity ->
-                Group(groupId = entity.groupId, title = entity.title)
+                val title = if (entity.titleIv.isNotEmpty()) {
+                    EncryptionUtil.decrypt(entity.title, entity.titleIv)
+                } else {
+                    // Legacy pre-v6 row stored in plaintext
+                    entity.title
+                }
+                Group(groupId = entity.groupId, title = title)
             }.toMutableList()
         }
     }

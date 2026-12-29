@@ -5,7 +5,7 @@ import android.media.AudioAttributes
 import android.media.AudioManager
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
-import android.util.Log
+import com.app.assistant.common.RedactingLogger
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 
@@ -26,7 +26,7 @@ class NativeTtsManager(
         textToSpeech = TextToSpeech(context.applicationContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 isInitialized = true
-                Log.d("NativeTtsManager", "Initialization Success")
+                RedactingLogger.d("NativeTtsManager", "Initialization Success")
                 textToSpeech?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         onSpeakingStateChanged(true)
@@ -63,7 +63,7 @@ class NativeTtsManager(
                     pendingUtterances.clear()
                 }
             } else {
-                Log.e("NativeTtsManager", "Initialization Failed")
+                RedactingLogger.e("NativeTtsManager", "Initialization Failed")
                 synchronized(pendingUtterances) {
                     pendingUtterances.clear()
                 }
@@ -75,12 +75,12 @@ class NativeTtsManager(
     override fun speak(text: String, queueMode: Int) {
         val tts = textToSpeech
         if (tts == null) {
-            Log.w("NativeTtsManager", "TTS is null")
+            RedactingLogger.w("NativeTtsManager", "TTS is null")
             return
         }
 
         if (!isInitialized) {
-            Log.i("NativeTtsManager", "TTS not initialized yet. Queueing utterance: $text")
+            RedactingLogger.i("NativeTtsManager", "TTS not initialized yet. Queueing utterance (len=${text.length})")
             synchronized(pendingUtterances) {
                 if (queueMode == TtsManager.QUEUE_FLUSH) {
                     pendingUtterances.clear()

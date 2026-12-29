@@ -2228,7 +2228,7 @@ fun SettingsScreenContentPreview() {
         val context = LocalContext.current
         val dummyViewModel = remember {
             SettingsViewModel(
-                settingsRepository = com.app.assistant.repository.SettingsRepository(context),
+                settingsRepository = com.app.assistant.repository.SettingsRepository.getInstance(context),
                 okHttpClient = okhttp3.OkHttpClient()
             )
         }
@@ -2288,7 +2288,7 @@ fun SettingsScreenContentCustomPreview() {
         val context = LocalContext.current
         val dummyViewModel = remember {
             SettingsViewModel(
-                settingsRepository = com.app.assistant.repository.SettingsRepository(context),
+                settingsRepository = com.app.assistant.repository.SettingsRepository.getInstance(context),
                 okHttpClient = okhttp3.OkHttpClient()
             )
         }

@@ -7,7 +7,7 @@ import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaFormat
-import android.util.Log
+import com.app.assistant.common.RedactingLogger
 import com.app.assistant.config.SpeechConfig
 import com.app.assistant.repository.SettingsRepository
 import kotlinx.coroutines.*
@@ -65,7 +65,7 @@ class EdgeTtsApiManager(
     )
 
     init {
-        Log.i("EdgeTtsApiManager", "[EdgeTTS] Initialized")
+        RedactingLogger.i("EdgeTtsApiManager", "[EdgeTTS] Initialized")
         startProcessing()
     }
 
@@ -81,7 +81,7 @@ class EdgeTtsApiManager(
                 try {
                     ensureWebSocketConnected()
                 } catch (e: Exception) {
-                    Log.e("EdgeTtsApiManager", "Could not connect to WebSocket, skipping text: $text", e)
+                    RedactingLogger.e("EdgeTtsApiManager", "Could not connect to WebSocket, skipping utterance (len=${text.length})", e)
                     isGenerating = false
                     updateSpeakingState()
                     continue
@@ -105,7 +105,7 @@ class EdgeTtsApiManager(
                         streamChannel.send(stream)
                         stream.completionDeferred.await()
                     } catch (e: Exception) {
-                        Log.e("EdgeTtsApiManager", "Error in sequential streaming for requestId: $requestId", e)
+                        RedactingLogger.e("EdgeTtsApiManager", "Error in sequential streaming for requestId: $requestId", e)
                         stream.rawDataChannel.close()
                         stream.completionDeferred.complete(Unit)
                     }
@@ -235,7 +235,7 @@ class EdgeTtsApiManager(
                 }
 
             } catch (e: Exception) {
-                Log.e("EdgeTtsApiManager", "Error decoding/playing stream", e)
+                RedactingLogger.e("EdgeTtsApiManager", "Error decoding/playing stream", e)
             } finally {
                 try {
                     audioTrack.stop()
@@ -307,7 +307,7 @@ class EdgeTtsApiManager(
                     }
                 }
             } catch (e: Exception) {
-                Log.e("EdgeTtsApiManager", "Error parsing MP3 frames", e)
+                RedactingLogger.e("EdgeTtsApiManager", "Error parsing MP3 frames", e)
             } finally {
                 stream.frameChannel.close()
             }
@@ -336,7 +336,7 @@ class EdgeTtsApiManager(
         val connectDeferred = CompletableDeferred<WebSocket>()
         val listener = object : WebSocketListener() {
             override fun onOpen(ws: WebSocket, response: Response) {
-                Log.d("EdgeTtsApiManager", "WebSocket connected successfully")
+                RedactingLogger.d("EdgeTtsApiManager", "WebSocket connected successfully")
                 connectDeferred.complete(ws)
             }
 
@@ -353,14 +353,14 @@ class EdgeTtsApiManager(
             }
 
             override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                Log.d("EdgeTtsApiManager", "WebSocket closed")
+                RedactingLogger.d("EdgeTtsApiManager", "WebSocket closed")
                 if (webSocket == ws) {
                     webSocket = null
                 }
             }
 
             override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                Log.e("EdgeTtsApiManager", "WebSocket failure: ${t.message}", t)
+                RedactingLogger.e("EdgeTtsApiManager", "WebSocket failure: ${t.message}", t)
                 if (connectDeferred.isActive) {
                     connectDeferred.completeExceptionally(t)
                 }
@@ -383,7 +383,7 @@ class EdgeTtsApiManager(
                 connectDeferred.await()
             }
         } catch (e: Exception) {
-            Log.e("EdgeTtsApiManager", "Failed to connect WebSocket", e)
+            RedactingLogger.e("EdgeTtsApiManager", "Failed to connect WebSocket", e)
             webSocket = null
             throw e
         }
@@ -617,7 +617,7 @@ class EdgeTtsApiManager(
     }
 
     private fun stopPlaybackOnly() {
-        Log.i("EdgeTtsApiManager", "[EdgeTTS] Playback stopped/cleared")
+        RedactingLogger.i("EdgeTtsApiManager", "[EdgeTTS] Playback stopped/cleared")
         while (!speechQueue.isEmpty) {
             speechQueue.tryReceive()
         }
@@ -648,7 +648,7 @@ class EdgeTtsApiManager(
     }
 
     override fun shutdown() {
-        Log.i("EdgeTtsApiManager", "[EdgeTTS] Shutdown")
+        RedactingLogger.i("EdgeTtsApiManager", "[EdgeTTS] Shutdown")
         job.cancel()
         closeWebSocketConnection()
         ttsDispatcher.close()

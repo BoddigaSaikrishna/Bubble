@@ -351,7 +351,7 @@ fun AttachmentPreviewCard(
                         val decrypted = com.app.assistant.db.EncryptionUtil.decryptFile(fileBytes, attachment.iv)
                         bitmap = android.graphics.BitmapFactory.decodeByteArray(decrypted, 0, decrypted.size)
                     } catch (e: Exception) {
-                        e.printStackTrace()
+                        com.app.assistant.common.RedactingLogger.e("UserInputField", "Unexpected error", e)
                     }
                 }
             }

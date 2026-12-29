@@ -5,7 +5,7 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
-import android.util.Log
+import com.app.assistant.common.RedactingLogger
 import com.app.assistant.repository.SettingsRepository
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -65,7 +65,7 @@ class OfflineTtsManager(
             
             if (!durationPredictor.exists() || !textEncoder.exists() || !vectorEstimator.exists() || 
                 !vocoder.exists() || !ttsJson.exists() || !unicodeIndexer.exists() || !voiceStyle.exists()) {
-                Log.w("OfflineTtsManager", "Cannot init OfflineTts (SUPERTONIC): Missing files. durationPredictor: ${durationPredictor.exists()}, textEncoder: ${textEncoder.exists()}, vectorEstimator: ${vectorEstimator.exists()}, vocoder: ${vocoder.exists()}, ttsJson: ${ttsJson.exists()}, unicodeIndexer: ${unicodeIndexer.exists()}, voiceStyle: ${voiceStyle.exists()}")
+                RedactingLogger.w("OfflineTtsManager", "Cannot init OfflineTts (SUPERTONIC): Missing files. durationPredictor: ${durationPredictor.exists()}, textEncoder: ${textEncoder.exists()}, vectorEstimator: ${vectorEstimator.exists()}, vocoder: ${vocoder.exists()}, ttsJson: ${ttsJson.exists()}, unicodeIndexer: ${unicodeIndexer.exists()}, voiceStyle: ${voiceStyle.exists()}")
                 return false
             }
             
@@ -92,10 +92,10 @@ class OfflineTtsManager(
             // JNI initialization requires AssetManager to be null when loading absolute paths
             offlineTts = OfflineTts(null, config)
             isInitialized = true
-            Log.i("OfflineTtsManager", "Engine initialized successfully (type: SUPERTONIC)")
+            RedactingLogger.i("OfflineTtsManager", "Engine initialized successfully (type: SUPERTONIC)")
             return true
         } catch (e: Exception) {
-            Log.e("OfflineTtsManager", "Failed to initialize OfflineTts engine", e)
+            RedactingLogger.e("OfflineTtsManager", "Failed to initialize OfflineTts engine", e)
             return false
         }
     }
@@ -123,7 +123,7 @@ class OfflineTtsManager(
         generatorJob = scope.launch {
             for (text in speechQueue) {
                 if (!initTtsEngine()) {
-                    Log.w("OfflineTtsManager", "Engine not initialized. Skipping text: $text")
+                    RedactingLogger.w("OfflineTtsManager", "Engine not initialized. Skipping utterance (len=${text.length})")
                     continue
                 }
 
@@ -153,7 +153,7 @@ class OfflineTtsManager(
                 } catch (e: CancellationException) {
                     break
                 } catch (e: Exception) {
-                    Log.e("OfflineTtsManager", "Error generating speech", e)
+                    RedactingLogger.e("OfflineTtsManager", "Error generating speech", e)
                 }
 
                 if (speechQueue.isEmpty) {
@@ -234,7 +234,7 @@ class OfflineTtsManager(
             } catch (e: CancellationException) {
                 // normal cancellation
             } catch (e: Exception) {
-                Log.e("OfflineTtsManager", "Error playing audio stream", e)
+                RedactingLogger.e("OfflineTtsManager", "Error playing audio stream", e)
             } finally {
                 activeTrack?.let {
                     try { it.stop(); it.release() } catch (e: Exception) {}
@@ -361,7 +361,7 @@ class OfflineTtsManager(
                 it.release()
             }
         } catch (e: Exception) {
-            Log.e("OfflineTtsManager", "Error stopping AudioTrack", e)
+            RedactingLogger.e("OfflineTtsManager", "Error stopping AudioTrack", e)
         }
         audioTrack = null
         
@@ -389,7 +389,7 @@ class OfflineTtsManager(
                 offlineTts = null
             }
         } catch (e: Exception) {
-            Log.e("OfflineTtsManager", "Error releasing offline TTS", e)
+            RedactingLogger.e("OfflineTtsManager", "Error releasing offline TTS", e)
         }
         isInitialized = false
         ttsDispatcher.close()

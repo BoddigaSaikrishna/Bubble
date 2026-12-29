@@ -24,7 +24,7 @@ class NavigateUseCase(private val resourceProvider: ResourceProvider) {
                 onFailure(resourceProvider.getString("location_not_found"))
             }
         } catch (e: Exception) {
-            System.err.println("Error navigating: ${e.message}")
+            com.app.assistant.common.RedactingLogger.e("NavigateUseCase", "Error navigating: ${e.message}")
             onFailure(resourceProvider.getString("generic_error"))
         }
     }

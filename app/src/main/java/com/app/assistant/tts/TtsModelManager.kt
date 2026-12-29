@@ -1,42 +1,67 @@
 package com.app.assistant.tts
 
 import android.content.Context
-import android.os.Build
-import android.util.Log
+import com.app.assistant.common.RedactingLogger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
-class TtsModelManager(private val context: Context) {
+/**
+ * Downloads, size-verifies, safely extracts (pure-Java [SafeTarBz2Extractor]), and validates
+ * the Supertonic-3 INT8 offline TTS model for Sherpa-ONNX.
+ *
+ * Integrity honesty note:
+ * - Official GitHub release (`k2-fsa/sherpa-onnx` `tts-models` tag) reports exact archive
+ *   `Content-Length = 128,774,318` bytes, but does NOT publish a separate SHA-256 manifest.
+ * - We verify the exact archive byte length and optional caller-pinned [pinnedSha256], extract
+ *   with strict Zip-Slip/symlink/bomb defenses, and validate extracted model files before use.
+ */
+class TtsModelManager(
+    private val context: Context,
+    private val pinnedSha256: String? = null
+) {
 
-    private val baseDir = File(context.filesDir, "sherpa-onnx-tts")
-    private val modelDir = File(baseDir, "sherpa-onnx-supertonic-3-tts-int8-2026-05-11")
-    
-    private val downloadUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2"
-    
+    private val baseDir = File(context.filesDir, BASE_DIR_NAME)
+    private val modelDir = File(baseDir, MODEL_SUBDIR_NAME)
+
     private var currentCall: okhttp3.Call? = null
     private val isCancelled = AtomicBoolean(false)
 
     fun isModelDownloaded(): Boolean {
-        val durationPredictor = File(modelDir, "duration_predictor.int8.onnx")
-        val textEncoder = File(modelDir, "text_encoder.int8.onnx")
-        val vectorEstimator = File(modelDir, "vector_estimator.int8.onnx")
-        val vocoder = File(modelDir, "vocoder.int8.onnx")
+        return REQUIRED_FILES.all { name ->
+            val file = File(modelDir, name)
+            file.exists() && file.length() > 0L
+        }
+    }
+
+    /**
+     * Validates that all required Supertonic-3 artifacts exist, are non-trivial, and that
+     * `tts.json` begins as a JSON object before loading into native TTS runtime.
+     */
+    fun validateInstalledModel(): Boolean {
+        if (!isModelDownloaded()) return false
+        val onnxFiles = listOf(
+            "duration_predictor.int8.onnx",
+            "text_encoder.int8.onnx",
+            "vector_estimator.int8.onnx",
+            "vocoder.int8.onnx"
+        )
+        if (onnxFiles.any { File(modelDir, it).length() < MIN_ONNX_FILE_BYTES }) {
+            return false
+        }
         val ttsJson = File(modelDir, "tts.json")
-        val unicodeIndexer = File(modelDir, "unicode_indexer.bin")
-        val voiceStyle = File(modelDir, "voice.bin")
-        return durationPredictor.exists() && durationPredictor.length() > 0 &&
-               textEncoder.exists() && textEncoder.length() > 0 &&
-               vectorEstimator.exists() && vectorEstimator.length() > 0 &&
-               vocoder.exists() && vocoder.length() > 0 &&
-               ttsJson.exists() && ttsJson.length() > 0 &&
-               unicodeIndexer.exists() && unicodeIndexer.length() > 0 &&
-               voiceStyle.exists() && voiceStyle.length() > 0
+        return try {
+            val head = ttsJson.inputStream().bufferedReader().use { it.readLine()?.trim().orEmpty() }
+            head.startsWith("{")
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun deleteLocalModel(): Boolean {
@@ -44,13 +69,9 @@ class TtsModelManager(private val context: Context) {
     }
 
     private fun deleteDirectory(dir: File): Boolean {
+        if (!dir.exists()) return true
         if (dir.isDirectory) {
-            val children = dir.listFiles()
-            if (children != null) {
-                for (child in children) {
-                    deleteDirectory(child)
-                }
-            }
+            dir.listFiles()?.forEach { child -> deleteDirectory(child) }
         }
         return dir.delete()
     }
@@ -62,76 +83,79 @@ class TtsModelManager(private val context: Context) {
     ) {
         isCancelled.set(false)
         withContext(Dispatchers.IO) {
-            val tempArchive = File(context.cacheDir, "sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2")
+            val tempArchive = File(context.cacheDir, "$MODEL_SUBDIR_NAME.tar.bz2")
             try {
-                if (tempArchive.exists()) {
-                    tempArchive.delete()
-                }
-                
-                if (!baseDir.exists()) {
-                    baseDir.mkdirs()
-                }
+                if (tempArchive.exists()) tempArchive.delete()
+                if (!baseDir.exists()) baseDir.mkdirs()
 
-                val request = Request.Builder()
-                    .url(downloadUrl)
-                    .build()
-
+                val request = Request.Builder().url(OFFICIAL_DOWNLOAD_URL).build()
                 val call = client.newCall(request)
                 currentCall = call
 
-                if (isCancelled.get()) {
-                    throw IOException("Download cancelled by user")
-                }
+                if (isCancelled.get()) throw IOException("Download cancelled by user")
 
-                val response = call.execute()
-                if (!response.isSuccessful) {
-                    throw IOException("HTTP error code: ${response.code}")
-                }
+                val digest = MessageDigest.getInstance("SHA-256")
+                var downloadedBytes = 0L
 
-                val responseBody = response.body ?: throw IOException("Empty response body")
-                val totalBytes = responseBody.contentLength()
-                
-                responseBody.byteStream().use { inputStream ->
-                    FileOutputStream(tempArchive).use { outputStream ->
-                        val buffer = ByteArray(1024 * 64)
-                        var bytesRead: Int
-                        var downloadedBytes = 0L
+                call.execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IOException("HTTP error code: ${response.code}")
+                    }
+                    val responseBody = response.body ?: throw IOException("Empty response body")
+                    val totalBytes = responseBody.contentLength().takeIf { it > 0L } ?: EXPECTED_ARCHIVE_SIZE_BYTES
 
-                        while (inputStream.read(buffer).also { bytesRead = it } != -1) {
-                            if (isCancelled.get()) {
-                                throw IOException("Download cancelled by user")
+                    responseBody.byteStream().use { inputStream ->
+                        FileOutputStream(tempArchive).use { outputStream ->
+                            val buffer = ByteArray(1024 * 64)
+                            var bytesRead: Int
+                            while (inputStream.read(buffer).also { bytesRead = it } != -1) {
+                                if (isCancelled.get()) throw IOException("Download cancelled by user")
+                                outputStream.write(buffer, 0, bytesRead)
+                                digest.update(buffer, 0, bytesRead)
+                                downloadedBytes += bytesRead
+                                onProgress(downloadedBytes, totalBytes)
                             }
-                            outputStream.write(buffer, 0, bytesRead)
-                            downloadedBytes += bytesRead
-                            onProgress(downloadedBytes, totalBytes)
+                            outputStream.flush()
                         }
-                        outputStream.flush()
                     }
                 }
-                response.close()
 
-                if (isCancelled.get()) {
-                    throw IOException("Download cancelled by user")
+                if (isCancelled.get()) throw IOException("Download cancelled by user")
+
+                if (tempArchive.length() != EXPECTED_ARCHIVE_SIZE_BYTES) {
+                    throw IOException(
+                        "TTS archive size mismatch (got ${tempArchive.length()} B, expected $EXPECTED_ARCHIVE_SIZE_BYTES B)."
+                    )
                 }
 
-                // Extract archive
-                onProgress(totalBytes, totalBytes) // Mark download as 100% before extraction
-                val extractionSuccess = extractTarBz2(tempArchive, baseDir)
-                
-                if (extractionSuccess && isModelDownloaded()) {
+                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                if (!pinnedSha256.isNullOrBlank() && !actualSha.equals(pinnedSha256, ignoreCase = true)) {
+                    throw IOException("TTS archive SHA-256 mismatch against pinned digest.")
+                }
+
+                onProgress(EXPECTED_ARCHIVE_SIZE_BYTES, EXPECTED_ARCHIVE_SIZE_BYTES)
+
+                val extraction = SafeTarBz2Extractor.extract(tempArchive, baseDir)
+                if (!extraction.success) {
+                    deleteLocalModel()
+                    onComplete(false, extraction.errorMessage ?: "Safe archive extraction failed.")
+                    return@withContext
+                }
+
+                if (validateInstalledModel()) {
+                    RedactingLogger.i(TAG, "TTS model extracted (${extraction.extractedFileCount} files, sha256=$actualSha)")
                     onComplete(true, null)
                 } else {
-                    onComplete(false, "Extraction failed. Ensure your device has enough free storage.")
+                    deleteLocalModel()
+                    onComplete(false, "Downloaded TTS model failed file integrity validation.")
                 }
             } catch (e: Exception) {
-                Log.e("TtsModelManager", "Error downloading/extracting TTS model", e)
+                RedactingLogger.e(TAG, "Error downloading/extracting TTS model", e)
                 val msg = if (isCancelled.get()) "Download cancelled." else e.message ?: "Unknown error"
                 onComplete(false, msg)
             } finally {
                 currentCall = null
-                if (tempArchive.exists()) {
-                    tempArchive.delete()
-                }
+                if (tempArchive.exists()) tempArchive.delete()
             }
         }
     }
@@ -142,37 +166,23 @@ class TtsModelManager(private val context: Context) {
         currentCall = null
     }
 
-    private fun extractTarBz2(archiveFile: File, targetDir: File): Boolean {
-        targetDir.mkdirs()
-        try {
-            Log.i("TtsModelManager", "Starting native tar extraction of ${archiveFile.name} to ${targetDir.name}...")
-            val process = ProcessBuilder()
-                .command("tar", "-xjf", archiveFile.absolutePath, "-C", targetDir.absolutePath)
-                .redirectErrorStream(true)
-                .start()
-            
-            val exitCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                if (process.waitFor(90, java.util.concurrent.TimeUnit.SECONDS)) { // 90 secs timeout for slower devices
-                    process.exitValue()
-                } else {
-                    process.destroyForcibly()
-                    -1
-                }
-            } else {
-                process.waitFor()
-            }
-            
-            if (exitCode == 0) {
-                Log.i("TtsModelManager", "Native tar extraction completed successfully.")
-                return true
-            }
-            
-            val reader = process.inputStream.bufferedReader()
-            val output = reader.readText()
-            Log.e("TtsModelManager", "Native tar failed with exit code $exitCode. Output: $output")
-        } catch (e: Exception) {
-            Log.e("TtsModelManager", "Failed to run native tar command", e)
-        }
-        return false
+    companion object {
+        private const val TAG = "TtsModelManager"
+        private const val BASE_DIR_NAME = "sherpa-onnx-tts"
+        const val MODEL_SUBDIR_NAME = "sherpa-onnx-supertonic-3-tts-int8-2026-05-11"
+        const val OFFICIAL_DOWNLOAD_URL =
+            "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2"
+        const val EXPECTED_ARCHIVE_SIZE_BYTES = 128_774_318L
+        private const val MIN_ONNX_FILE_BYTES = 1_024L
+
+        val REQUIRED_FILES = listOf(
+            "duration_predictor.int8.onnx",
+            "text_encoder.int8.onnx",
+            "vector_estimator.int8.onnx",
+            "vocoder.int8.onnx",
+            "tts.json",
+            "unicode_indexer.bin",
+            "voice.bin"
+        )
     }
 }

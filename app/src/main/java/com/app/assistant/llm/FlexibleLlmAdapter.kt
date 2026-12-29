@@ -1,18 +1,34 @@
 package com.app.assistant.llm
 
-import android.util.Log
+import com.app.assistant.ai.LlmCallException
+import com.app.assistant.ai.LlmFailureKind
+import com.app.assistant.ai.ProviderConfigEvaluator
+import com.app.assistant.common.RedactingLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.json.Json
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 class FlexibleLlmAdapter(
     private val client: OkHttpClient,
@@ -23,55 +39,79 @@ class FlexibleLlmAdapter(
 ) : LlmAdapter {
     private val json = Json { ignoreUnknownKeys = true }
 
+    private val streamingClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .readTimeout(STREAM_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .callTimeout(0, TimeUnit.SECONDS)
+            .build()
+    }
+
     override suspend fun generateResponse(
         systemContext: String,
         messages: List<LlmMessage>
     ): String? {
-        val completionUrl = if (provider == LlmProvider.CUSTOM) LlmConfig.resolveCompletionUrl(config.url) else config.url
-        val url = completionUrl
-            .replace("{{API_KEY}}", apiKey)
-            .replace("{{MODEL}}", model)
-
-        val requestBuilder = Request.Builder().url(url)
-        for ((key, value) in config.headers) {
-            val resolvedValue = value
-                .replace("{{API_KEY}}", apiKey)
-                .replace("{{MODEL}}", model)
-            requestBuilder.addHeader(key, resolvedValue)
+        return try {
+            generateResponseOrThrow(systemContext, messages)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: LlmCallException) {
+            e.safeMessage
         }
+    }
 
-        val requestBodyString = buildRequestBodyString(systemContext, messages, isStream = false)
-        val mediaType = config.headers["Content-Type"]?.toMediaTypeOrNull() ?: "application/json".toMediaTypeOrNull()
-        val requestBody = requestBodyString.toRequestBody(mediaType)
+    /**
+     * Executes a single cancellable HTTP completion request and throws a redacted
+     * [LlmCallException] on transport or HTTP failures so upstream failover can react accurately.
+     */
+    suspend fun generateResponseOrThrow(
+        systemContext: String,
+        messages: List<LlmMessage>
+    ): String? {
+        val request = buildRequest(systemContext, messages, isStream = false)
+        val rawResponse = suspendCancellableCoroutine<String> { cont ->
+            val call = client.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isCancelled) return
+                    cont.resumeWithException(mapTransportException(e))
+                }
 
-        requestBuilder.post(requestBody)
-        val request = requestBuilder.build()
-
-        val rawResponse = withContext(Dispatchers.IO) {
-            try {
-                client.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) {
-                        val errorBody = response.body?.string() ?: ""
-                        Log.e("FlexibleLlmAdapter", "API request failed with code ${response.code}: $errorBody")
-                        if (response.code == 401) {
-                            return@withContext """{"error_code": 401, "msg": "API key is missing or invalid."}"""
+                override fun onResponse(call: Call, response: Response) {
+                    try {
+                        response.use { resp ->
+                            val bodyText = resp.body?.string().orEmpty()
+                            if (!resp.isSuccessful) {
+                                val kind = ProviderConfigEvaluator.classifyHttpStatus(resp.code)
+                                val detail = RedactingLogger.redact(extractErrorMessage(bodyText) ?: "HTTP ${resp.code}")
+                                RedactingLogger.e(
+                                    TAG,
+                                    "Provider=${provider.name} request failed status=${resp.code} kind=$kind"
+                                )
+                                val safeMsg = when (resp.code) {
+                                    401, 403 -> "${provider.displayName} rejected credentials (HTTP ${resp.code}). Verify your API key."
+                                    429 -> "${provider.displayName} rate limit reached (HTTP 429)."
+                                    in 500..599 -> "${provider.displayName} server error (HTTP ${resp.code})."
+                                    else -> "${provider.displayName} error (HTTP ${resp.code}): $detail"
+                                }
+                                if (!cont.isCancelled) {
+                                    cont.resumeWithException(LlmCallException(kind, resp.code, safeMsg))
+                                }
+                                return
+                            }
+                            if (!cont.isCancelled) {
+                                cont.resume(bodyText)
+                            }
                         }
-                        val errMsg = extractErrorMessage(errorBody) ?: "API error (HTTP ${response.code})."
-                        return@withContext """{"error_code": ${response.code}, "msg": "$errMsg"}"""
+                    } catch (e: Exception) {
+                        if (!cont.isCancelled) {
+                            cont.resumeWithException(
+                                LlmCallException(LlmFailureKind.UNKNOWN, null, "Failed to read ${provider.displayName} response.", e)
+                            )
+                        }
                     }
-                    response.body!!.string()
                 }
-            } catch (e: UnknownHostException) {
-                """{"error_code": 503, "msg": "Seems this device is offline. Maybe try checking data connection."}"""
-            } catch (e: Exception) {
-                Log.e("FlexibleLlmAdapter", "Error during LLM API call", e)
-                val msg = if (e is IOException && e.message?.contains("Insecure HTTP") == true) {
-                    e.message!!
-                } else {
-                    "Seems some issue in LLM server. Please try again."
-                }
-                """{"error_code": 500, "msg": "$msg"}"""
-            }
+            })
         }
 
         return extractResponseContent(rawResponse, config.responsePath)
@@ -81,12 +121,115 @@ class FlexibleLlmAdapter(
         systemContext: String,
         messages: List<LlmMessage>
     ): Flow<String> = flow {
+        try {
+            generateResponseStreamOrThrow(systemContext, messages).collect { emit(it) }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: LlmCallException) {
+            emit(e.safeMessage)
+        }
+    }
+
+    /**
+     * Streams chunks from the provider while ensuring immediate socket cancellation when the
+     * collecting coroutine is cancelled. Throws [LlmCallException] if a failure occurs before
+     * or during streaming.
+     */
+    fun generateResponseStreamOrThrow(
+        systemContext: String,
+        messages: List<LlmMessage>
+    ): Flow<String> = flow {
+        val request = buildRequest(systemContext, messages, isStream = true)
+        val call = streamingClient.newCall(request)
+        val job = currentCoroutineContext()[Job]
+        val cancelHandle = job?.invokeOnCompletion { cause ->
+            if (cause != null) call.cancel()
+        }
+
+        var response: Response? = null
+        try {
+            val resp = try {
+                call.execute()
+            } catch (e: IOException) {
+                if (!currentCoroutineContext().isActive || call.isCanceled()) {
+                    throw CancellationException("LLM streaming cancelled.", e)
+                }
+                throw mapTransportException(e)
+            }
+            response = resp
+
+            if (!resp.isSuccessful) {
+                val errorBody = resp.body?.string().orEmpty()
+                val kind = ProviderConfigEvaluator.classifyHttpStatus(resp.code)
+                val detail = RedactingLogger.redact(extractErrorMessage(errorBody) ?: "HTTP ${resp.code}")
+                RedactingLogger.e(
+                    TAG,
+                    "Provider=${provider.name} stream failed status=${resp.code} kind=$kind"
+                )
+                val safeMsg = when (resp.code) {
+                    401, 403 -> "${provider.displayName} rejected credentials (HTTP ${resp.code}). Verify your API key."
+                    429 -> "${provider.displayName} rate limit reached (HTTP 429)."
+                    in 500..599 -> "${provider.displayName} server error (HTTP ${resp.code})."
+                    else -> "${provider.displayName} error (HTTP ${resp.code}): $detail"
+                }
+                throw LlmCallException(kind, resp.code, safeMsg)
+            }
+
+            val responseBody = resp.body
+                ?: throw LlmCallException(LlmFailureKind.SERVER_ERROR, resp.code, "Empty response body from ${provider.displayName}.")
+
+            responseBody.byteStream().bufferedReader().use { reader ->
+                var line: String?
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    line = try {
+                        reader.readLine()
+                    } catch (e: IOException) {
+                        if (!currentCoroutineContext().isActive || call.isCanceled()) {
+                            throw CancellationException("LLM stream read cancelled.", e)
+                        }
+                        throw mapTransportException(e)
+                    }
+                    val currentLine = line ?: break
+                    if (currentLine.startsWith("data: ")) {
+                        val dataContent = currentLine.substring(6).trim()
+                        if (dataContent == "[DONE]") break
+                        if (dataContent.isNotEmpty()) {
+                            val chunkText = extractChunkContent(dataContent, config.responsePath)
+                            if (!chunkText.isNullOrEmpty()) emit(chunkText)
+                        }
+                    } else {
+                        var cleanedLine = currentLine.trim()
+                        if (cleanedLine.endsWith(",")) {
+                            cleanedLine = cleanedLine.substring(0, cleanedLine.length - 1).trim()
+                        }
+                        if (cleanedLine.startsWith("{") && cleanedLine.endsWith("}")) {
+                            val chunkText = extractChunkContent(cleanedLine, config.responsePath)
+                            if (!chunkText.isNullOrEmpty()) emit(chunkText)
+                        }
+                    }
+                }
+            }
+        } finally {
+            cancelHandle?.dispose()
+            try {
+                response?.close()
+            } catch (_: Exception) {
+            }
+        }
+    }.flowOn(Dispatchers.IO)
+
+    private fun buildRequest(
+        systemContext: String,
+        messages: List<LlmMessage>,
+        isStream: Boolean
+    ): Request {
         val completionUrl = if (provider == LlmProvider.CUSTOM) LlmConfig.resolveCompletionUrl(config.url) else config.url
         var url = completionUrl
             .replace("{{API_KEY}}", apiKey)
             .replace("{{MODEL}}", model)
 
-        if (url.contains(":generateContent")) {
+        if (isStream && url.contains(":generateContent")) {
             url = url.replace(":generateContent", ":streamGenerateContent")
             if (!url.contains("alt=sse")) {
                 url = if (url.contains("?")) {
@@ -105,77 +248,40 @@ class FlexibleLlmAdapter(
             requestBuilder.addHeader(key, resolvedValue)
         }
 
-        val requestBodyString = buildRequestBodyString(systemContext, messages, isStream = true)
+        val requestBodyString = buildRequestBodyString(systemContext, messages, isStream = isStream)
         val mediaType = config.headers["Content-Type"]?.toMediaTypeOrNull() ?: "application/json".toMediaTypeOrNull()
-        val requestBody = requestBodyString.toRequestBody(mediaType)
+        return requestBuilder.post(requestBodyString.toRequestBody(mediaType)).build()
+    }
 
-        requestBuilder.post(requestBody)
-        val request = requestBuilder.build()
-
-        var networkErrorMessage: String? = null
-        val response = try {
-            client.newCall(request).execute()
-        } catch (e: UnknownHostException) {
-            networkErrorMessage = "Seems this device is offline. Maybe try checking data connection."
-            null
-        } catch (e: Exception) {
-            if (e is IOException && e.message?.contains("Insecure HTTP") == true) {
-                networkErrorMessage = e.message
-            }
-            null
+    private fun mapTransportException(e: IOException): LlmCallException {
+        val rawMsg = e.message.orEmpty()
+        return when {
+            rawMsg.contains("Insecure HTTP", ignoreCase = true) -> LlmCallException(
+                LlmFailureKind.SECURITY_REJECTED,
+                null,
+                RedactingLogger.redact(rawMsg),
+                e
+            )
+            e is SocketTimeoutException || e is InterruptedIOException -> LlmCallException(
+                LlmFailureKind.TIMEOUT,
+                null,
+                "${provider.displayName} request timed out.",
+                e
+            )
+            e is UnknownHostException -> LlmCallException(
+                LlmFailureKind.NETWORK,
+                null,
+                "Device appears offline or cannot reach ${provider.displayName}.",
+                e
+            )
+            else -> LlmCallException(
+                LlmFailureKind.NETWORK,
+                null,
+                "Unable to connect to ${provider.displayName}.",
+                e
+            )
         }
-
-        if (response == null) {
-            emit(networkErrorMessage ?: "Seems this device is offline or LLM server is unreachable.")
-            return@flow
-        }
-
-        if (!response.isSuccessful) {
-            val errorBody = response.body?.string() ?: ""
-            Log.e("FlexibleLlmAdapter", "API streaming request failed with code ${response.code}: $errorBody")
-            val errMsg = extractErrorMessage(errorBody) ?: "API error (HTTP ${response.code})."
-            emit("Error: $errMsg")
-            response.close()
-            return@flow
-        }
-
-        val responseBody = response.body
-        if (responseBody == null) {
-            emit("Error: Empty response body")
-            response.close()
-            return@flow
-        }
-
-        responseBody.byteStream().bufferedReader().use { reader ->
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                val currentLine = line ?: break
-                if (currentLine.startsWith("data: ")) {
-                    val dataContent = currentLine.substring(6).trim()
-                    if (dataContent == "[DONE]") {
-                        break
-                    }
-                    if (dataContent.isNotEmpty()) {
-                        val chunkText = extractChunkContent(dataContent, config.responsePath)
-                        if (!chunkText.isNullOrEmpty()) {
-                            emit(chunkText)
-                        }
-                    }
-                } else {
-                    var cleanedLine = currentLine.trim()
-                    if (cleanedLine.endsWith(",")) {
-                        cleanedLine = cleanedLine.substring(0, cleanedLine.length - 1).trim()
-                    }
-                    if (cleanedLine.startsWith("{") && cleanedLine.endsWith("}")) {
-                        val chunkText = extractChunkContent(cleanedLine, config.responsePath)
-                        if (!chunkText.isNullOrEmpty()) {
-                            emit(chunkText)
-                        }
-                    }
-                }
-            }
-        }
-    }.flowOn(Dispatchers.IO)
+    }
 
     private fun buildRequestBodyString(systemContext: String, messages: List<LlmMessage>, isStream: Boolean): String {
         val hasSystemContextPlaceholder = config.requestTemplate.contains("{{SYSTEM_CONTEXT}}")
@@ -202,7 +308,7 @@ class FlexibleLlmAdapter(
             } else {
                 buildMultimodalMessageJson(roleValue, msg.content, msg.attachments, provider)
             }
-            
+
             serializedMessagesBuilder.append(msgJson)
             if (index < messagesToSerialize.size - 1) {
                 serializedMessagesBuilder.append(",")
@@ -285,7 +391,7 @@ class FlexibleLlmAdapter(
             extracted = extractValueFromJson(jsonStr, "delta.text")
             if (!extracted.isNullOrEmpty()) return extracted
         }
-        
+
         for (fallbackPath in listOf(
             "choices[0].delta.content",
             "delta.text",
@@ -311,23 +417,18 @@ class FlexibleLlmAdapter(
                 if (msg is kotlinx.serialization.json.JsonPrimitive && msg !is kotlinx.serialization.json.JsonNull) return msg.content
             }
             null
-        } catch (e: Exception) {
-            errorBody.take(150)
+        } catch (_: Exception) {
+            RedactingLogger.redact(errorBody.take(120))
         }
     }
 
     private fun extractResponseContent(rawResponse: String, path: String): String? {
-        try {
-            if (rawResponse.contains("error_code")) {
-                val errExtract = extractValueFromJson(rawResponse, "msg")
-                if (errExtract != null) return errExtract
-            }
-
+        return try {
             val extracted = extractValueFromJson(rawResponse, path) ?: return null
-            return extracted.trim()
+            extracted.trim()
         } catch (e: Exception) {
-            Log.e("FlexibleLlmAdapter", "Error extracting LLM response", e)
-            return null
+            RedactingLogger.e(TAG, "Error extracting ${provider.name} response", e)
+            null
         }
     }
 
@@ -357,29 +458,15 @@ class FlexibleLlmAdapter(
             } else {
                 null
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             null
         }
     }
 
-    private fun escapeJsonString(input: String): String {
-        val builder = StringBuilder()
-        for (ch in input) {
-            when (ch) {
-                '"' -> builder.append("\\\"")
-                '\\' -> builder.append("\\\\")
-                '\n' -> builder.append("\\n")
-                '\r' -> builder.append("\\r")
-                '\t' -> builder.append("\\t")
-                else -> {
-                    if (ch.code < 0x20) {
-                        builder.append(String.format("\\u%04x", ch.code))
-                    } else {
-                        builder.append(ch)
-                    }
-                }
-            }
-        }
-        return builder.toString()
+    private fun escapeJsonString(input: String): String = LlmConfig.escapeJsonString(input)
+
+    companion object {
+        private const val TAG = "FlexibleLlmAdapter"
+        private const val STREAM_READ_TIMEOUT_SECONDS = 45L
     }
 }

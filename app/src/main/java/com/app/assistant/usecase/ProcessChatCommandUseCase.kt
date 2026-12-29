@@ -14,7 +14,10 @@ import java.util.Locale
 
 class ProcessChatCommandUseCase(
     private val getAiResponseUseCase: GetAiResponseUseCase,
-    private val settingsRepository: SettingsRepository
+    private val settingsRepository: SettingsRepository,
+    private val aiOrchestrator: com.app.assistant.ai.AiOrchestrator =
+        com.app.assistant.ai.AiOrchestrator(com.app.assistant.ai.UseCaseAiTextProvider(getAiResponseUseCase)),
+    private val localMemoryRepository: com.app.assistant.repository.LocalMemoryRepository? = null
 ) {
     fun cleanAndPunctuate(input: String): String {
         val trimmedInput = input.trim()
@@ -64,14 +67,25 @@ class ProcessChatCommandUseCase(
     fun getCategoryFromString(categoryName: String): Category =
         Category.entries.find { it.name == categoryName.uppercase() } ?: Category.OTHER
 
+    fun getPrimaryTargetInfo(): Pair<String, Boolean> = getAiResponseUseCase.getPrimaryTargetInfo()
+
+    fun isPrimaryTargetLocalOnly(): Boolean = getAiResponseUseCase.isPrimaryTargetLocalOnly()
+
     suspend fun getAiChatResponse(
         systemContext: String,
         chatHistory: List<Conversation>,
         isHandsFreeActive: Boolean = false,
         isVisionActive: Boolean = false,
-        isScreenActive: Boolean = false
+        isScreenActive: Boolean = false,
+        approvedAttachmentIds: Set<Long> = emptySet(),
+        isTargetLocalOnly: Boolean = getAiResponseUseCase.isPrimaryTargetLocalOnly()
     ): String? = withContext(Dispatchers.IO) {
-        val messages = mapConversationsToLlmMessages(systemContext, chatHistory, isHandsFreeActive, isVisionActive, isScreenActive)
+        val enrichedContext = enrichWithSafeMemory(systemContext)
+        val messages = mapConversationsToLlmMessages(
+            enrichedContext, chatHistory, isHandsFreeActive, isVisionActive, isScreenActive,
+            approvedAttachmentIds = approvedAttachmentIds,
+            isTargetLocalOnly = isTargetLocalOnly
+        )
         getAiResponseUseCase.execute(messages)
     }
 
@@ -80,22 +94,42 @@ class ProcessChatCommandUseCase(
         chatHistory: List<Conversation>,
         isHandsFreeActive: Boolean = false,
         isVisionActive: Boolean = false,
-        isScreenActive: Boolean = false
+        isScreenActive: Boolean = false,
+        approvedAttachmentIds: Set<Long> = emptySet(),
+        isTargetLocalOnly: Boolean = getAiResponseUseCase.isPrimaryTargetLocalOnly()
     ): kotlinx.coroutines.flow.Flow<String> = flow {
         val messages = withContext(Dispatchers.IO) {
-            mapConversationsToLlmMessages(systemContext, chatHistory, isHandsFreeActive, isVisionActive, isScreenActive)
+            val enrichedContext = enrichWithSafeMemory(systemContext)
+            mapConversationsToLlmMessages(
+                enrichedContext, chatHistory, isHandsFreeActive, isVisionActive, isScreenActive,
+                approvedAttachmentIds = approvedAttachmentIds,
+                isTargetLocalOnly = isTargetLocalOnly
+            )
         }
-        getAiResponseUseCase.executeStream(messages).collect {
+        aiOrchestrator.streamReply(messages).collect {
             emit(it)
         }
     }.flowOn(Dispatchers.IO)
 
-    private fun mapConversationsToLlmMessages(
+    private suspend fun enrichWithSafeMemory(baseSystemContext: String): String {
+        val repo = localMemoryRepository ?: return baseSystemContext
+        if (!settingsRepository.isSharePreferencesWithAiEnabled()) return baseSystemContext
+        return try {
+            val safeBlock = com.app.assistant.ai.PromptInjectionGuard.formatSafeMemoryBlock(repo.listMemories())
+            if (safeBlock.isBlank()) baseSystemContext else "$baseSystemContext\n\n$safeBlock"
+        } catch (_: Exception) {
+            baseSystemContext
+        }
+    }
+
+    internal fun mapConversationsToLlmMessages(
         systemContext: String,
         chatHistory: List<Conversation>,
         isHandsFreeActive: Boolean = false,
         isVisionActive: Boolean = false,
-        isScreenActive: Boolean = false
+        isScreenActive: Boolean = false,
+        approvedAttachmentIds: Set<Long> = emptySet(),
+        isTargetLocalOnly: Boolean = false
     ): List<LlmMessage> {
         val messages = mutableListOf<LlmMessage>()
         messages.add(LlmMessage(role = "system", content = systemContext))
@@ -112,7 +146,19 @@ class ProcessChatCommandUseCase(
             if (item.isLoading) continue
             val role = if (item.isMe) "user" else "assistant"
             val llmAttachments = if (item.attachments.isNotEmpty()) {
-                val filtered = item.attachments.filter { att ->
+                val consented = selectConsentedAttachments(
+                    attachments = item.attachments,
+                    approvedAttachmentIds = approvedAttachmentIds,
+                    isTargetLocalOnly = isTargetLocalOnly
+                )
+                val skippedCount = item.attachments.size - consented.size
+                if (skippedCount > 0) {
+                    com.app.assistant.common.RedactingLogger.i(
+                        "ProcessChatCommand",
+                        "Skipped $skippedCount attachment(s) without external upload consent."
+                    )
+                }
+                val filtered = consented.filter { att ->
                     if (att.mimeType.startsWith("text/") || att.mimeType == "application/json") {
                         false
                     } else {
@@ -147,12 +193,27 @@ class ProcessChatCommandUseCase(
                     }
                 } else null
             } else null
-            messages.add(LlmMessage(role = role, content = item.text, attachments = llmAttachments))
+            val safeContent = if (role == "user") {
+                com.app.assistant.ai.PromptInjectionGuard.sanitizeUntrustedText(item.text, maxLen = 4000)
+            } else {
+                item.text
+            }
+            messages.add(LlmMessage(role = role, content = safeContent, attachments = llmAttachments))
         }
         return messages
     }
 
     companion object {
+        internal fun selectConsentedAttachments(
+            attachments: List<com.app.assistant.model.Attachment>,
+            approvedAttachmentIds: Set<Long>,
+            isTargetLocalOnly: Boolean
+        ): List<com.app.assistant.model.Attachment> {
+            return attachments.filter { att ->
+                isTargetLocalOnly || att.approvedForExternalUpload || att.id in approvedAttachmentIds
+            }
+        }
+
         private val negativePatterns = listOf(
             Regex("\\bno\\b", RegexOption.IGNORE_CASE),
             Regex("\\bnah\\b", RegexOption.IGNORE_CASE),

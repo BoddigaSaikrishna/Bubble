@@ -12,7 +12,6 @@ import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
-import android.util.Log
 import androidx.core.app.ActivityCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -31,18 +30,48 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.ByteArrayOutputStream
 import com.app.assistant.config.SpeechConfig
+import com.app.assistant.voice.VoiceErrorMapper
 
 class SpeechRecognizerManager(
     private val context: Context,
     private val scope: CoroutineScope,
     private val okHttpClient: okhttp3.OkHttpClient = com.app.assistant.viewmodel.MainViewModelFactory.okHttpClient,
 ) {
-    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-    private val settingsRepository = com.app.assistant.repository.SettingsRepository(context)
+    private val audioManager = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val audioRoutingHelper = AudioRoutingHelper(context)
+    private val settingsRepository = com.app.assistant.repository.SettingsRepository.getInstance(context)
     private var speechRecognizer: android.speech.SpeechRecognizer? = null
     private var isListening = false
+    private val activeSessionSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile
+    private var deliveredSessionSeq: Long = -1L
+    private var audioFocusRequest: android.media.AudioFocusRequest? = null
+    @Volatile
+    private var hasAudioFocus = false
 
     var shouldIgnoreUiHidden: () -> Boolean = { false }
+    var onBargeInRequested: (() -> Unit)? = null
+    var onAudioFocusLost: (() -> Unit)? = null
+    var onErrorWithMessage: ((errorCode: Int, message: String) -> Unit)? = null
+
+    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                if (isListening) {
+                    com.app.assistant.common.RedactingLogger.i(
+                        "SpeechRecognizerMgr",
+                        "Audio focus lost ($focusChange); stopping active recognition."
+                    )
+                    stop()
+                    onAudioFocusLost?.invoke()
+                }
+            }
+        }
+    }
+
+    @Volatile
+    private var lastAudioLevelDispatchMs: Long = 0L
 
     fun isListeningActive(): Boolean = isListening
 
@@ -102,8 +131,8 @@ class SpeechRecognizerManager(
     private fun initVad() {
         if (vad != null) return
         try {
-            if (!modelManager.isModelDownloaded()) {
-                Log.w("SpeechRecognizerManager", "Cannot init VAD: Model files not downloaded.")
+            if (!modelManager.isModelDownloaded() || !modelManager.validateInstalledModel()) {
+                com.app.assistant.common.RedactingLogger.w("SpeechRecognizerManager", "Cannot init VAD: Model files missing or failed SHA-256 check.")
                 return
             }
 
@@ -125,9 +154,9 @@ class SpeechRecognizerManager(
                 assetManager = null,
                 config = vadConfig
             )
-            Log.i("SpeechRecognizerManager", "[Silero VAD] Initialized successfully")
+            com.app.assistant.common.RedactingLogger.i("SpeechRecognizerManager", "[Silero VAD] Initialized successfully")
         } catch (e: Exception) {
-            Log.e("SpeechRecognizerManager", "Failed to initialize VAD from disk", e)
+            com.app.assistant.common.RedactingLogger.e("SpeechRecognizerManager", "Failed to initialize VAD from disk", e)
         }
     }
 
@@ -135,8 +164,8 @@ class SpeechRecognizerManager(
     private fun initOfflineRecognizer() {
         if (offlineRecognizer != null) return
         try {
-            if (!modelManager.isModelDownloaded()) {
-                Log.w("SpeechRecognizerManager", "Cannot init Parakeet: Model files not downloaded.")
+            if (!modelManager.isModelDownloaded() || !modelManager.validateInstalledModel()) {
+                com.app.assistant.common.RedactingLogger.w("SpeechRecognizerManager", "Cannot init Parakeet: Model files missing or failed SHA-256 check.")
                 return
             }
 
@@ -164,9 +193,9 @@ class SpeechRecognizerManager(
                 assetManager = null,
                 config = recognizerConfig
             )
-            Log.i("SpeechRecognizerManager", "[Parakeet Recognizer] Initialized successfully")
+            com.app.assistant.common.RedactingLogger.i("SpeechRecognizerManager", "[Parakeet Recognizer] Initialized successfully")
         } catch (e: Exception) {
-            Log.e("SpeechRecognizerManager", "Failed to initialize Parakeet from disk", e)
+            com.app.assistant.common.RedactingLogger.e("SpeechRecognizerManager", "Failed to initialize Parakeet from disk", e)
         }
     }
 
@@ -182,7 +211,7 @@ class SpeechRecognizerManager(
 
     fun startListening(isHandsFree: Boolean = false, listener: SpeechListener) {
         val mode = settingsRepository.getSttMode()
-        Log.i("SpeechRecognizerManager", "[Listening] Start Listening requested. Hands-free: $isHandsFree, STT Mode: $mode")
+        com.app.assistant.common.RedactingLogger.i("SpeechRecognizerManager", "[Listening] Start Listening requested. Hands-free: $isHandsFree, STT Mode: $mode")
         
         isInHybridTransition = false
         hybridPrefixText = ""
@@ -193,7 +222,7 @@ class SpeechRecognizerManager(
             if (modelManager.isModelDownloaded()) {
                 startThreeLayerPipeline(isHandsFree = true, listener)
             } else {
-                Log.w("SpeechRecognizerManager", "Hands-free requested but model not downloaded. Falling back to Native STT.")
+                com.app.assistant.common.RedactingLogger.w("SpeechRecognizerManager", "Hands-free requested but model not downloaded. Falling back to Native STT.")
                 startNativeListening(listener)
             }
             return
@@ -207,7 +236,7 @@ class SpeechRecognizerManager(
                 if (modelManager.isModelDownloaded()) {
                     startThreeLayerPipeline(isHandsFree = false, listener)
                 } else {
-                    Log.w("SpeechRecognizerManager", "Parakeet selected but not downloaded. Falling back to Native STT.")
+                    com.app.assistant.common.RedactingLogger.w("SpeechRecognizerManager", "Parakeet selected but not downloaded. Falling back to Native STT.")
                     startNativeListening(listener)
                 }
             }
@@ -219,7 +248,7 @@ class SpeechRecognizerManager(
                         startHybridTransitionListening(listener)
                     }
                 } else {
-                    Log.w("SpeechRecognizerManager", "Hybrid selected but model not downloaded. Using Native STT.")
+                    com.app.assistant.common.RedactingLogger.w("SpeechRecognizerManager", "Hybrid selected but model not downloaded. Using Native STT.")
                     startNativeListening(listener)
                 }
             }
@@ -227,7 +256,7 @@ class SpeechRecognizerManager(
                 if (modelManager.isModelDownloaded()) {
                     startThreeLayerPipeline(isHandsFree = isHandsFree, listener)
                 } else {
-                    Log.w("SpeechRecognizerManager", "STT API selected but VAD model not downloaded. Falling back to Native STT.")
+                    com.app.assistant.common.RedactingLogger.w("SpeechRecognizerManager", "STT API selected but VAD model not downloaded. Falling back to Native STT.")
                     startNativeListening(listener)
                 }
             }
@@ -263,8 +292,11 @@ class SpeechRecognizerManager(
         }
 
         override fun stopTtsPlayback() {
-            // This propagates TTS state change
+            // Notify host TTS manager to stop immediately (state already moved to LISTENING in VoiceStateMachine).
             isTtsSpeaking = false
+            scope.launch(Dispatchers.Main) {
+                onBargeInRequested?.invoke()
+            }
         }
 
         override fun onMicReady(ready: Boolean) {
@@ -274,6 +306,16 @@ class SpeechRecognizerManager(
                 }
             }
         }
+    }
+
+    private fun dispatchError(
+        listener: SpeechListener?,
+        errorCode: Int,
+        customMessage: String? = null
+    ) {
+        val message = customMessage ?: VoiceErrorMapper.describeSpeechError(errorCode)
+        onErrorWithMessage?.invoke(errorCode, message)
+        listener?.onError(errorCode)
     }
 
     private fun startThreeLayerPipeline(isHandsFree: Boolean, listener: SpeechListener) {
@@ -289,9 +331,14 @@ class SpeechRecognizerManager(
 
                     val activeVad = vad
                     if (activeVad == null) {
-                        Log.e("SpeechRecognizerManager", "VAD is null. Cannot listen.")
+                        com.app.assistant.common.RedactingLogger.e("SpeechRecognizerManager", "VAD is null. Cannot listen.")
                         withContext(Dispatchers.Main) {
-                            listener.onError(-1)
+                            voiceStateMachine?.onError()
+                            dispatchError(
+                                listener,
+                                SpeechRecognizer.ERROR_CLIENT,
+                                "Offline VAD model is not ready. Re-download the speech model in Settings."
+                            )
                         }
                         return@withContext
                     }
@@ -317,11 +364,27 @@ class SpeechRecognizerManager(
                     vadIntelligenceProcessor = vadProcessor
 
                     // Initialize the Audio Hygiene Layer (Layer 1)
-                    val audioProcessor = AudioHygieneProcessor(context, scope, isHandsFree) { floatSamples ->
-                        val rms = calculateRMS(floatSamples)
-                        val normalized = (rms / 0.15f).coerceIn(0f, 1f)
-                        scope.launch(Dispatchers.Main) {
-                            listener.onAudioLevelChanged(normalized)
+                    var audioErrorReported = false
+                    val audioProcessor = AudioHygieneProcessor(
+                        context = context,
+                        scope = scope,
+                        isHandsFree = isHandsFree,
+                        onError = { errorMsg ->
+                            audioErrorReported = true
+                            scope.launch(Dispatchers.Main) {
+                                voiceStateMachine?.onError()
+                                dispatchError(listener, SpeechRecognizer.ERROR_AUDIO, errorMsg)
+                            }
+                        }
+                    ) { floatSamples ->
+                        val now = System.currentTimeMillis()
+                        if (now - lastAudioLevelDispatchMs >= AUDIO_LEVEL_THROTTLE_MS) {
+                            lastAudioLevelDispatchMs = now
+                            val rms = calculateRMS(floatSamples)
+                            val normalized = (rms / 0.15f).coerceIn(0f, 1f)
+                            scope.launch(Dispatchers.Main) {
+                                listener.onAudioLevelChanged(normalized)
+                            }
                         }
                         // Pass samples directly up to Layer 2
                         vadProcessor.acceptSamples(floatSamples)
@@ -330,22 +393,32 @@ class SpeechRecognizerManager(
 
                     vadProcessor.clear()
                     if (isMicMuted) {
-                        Log.i("SpeechRecognizerManager", "Pipeline initialized but mic is muted. Not starting AudioRecord.")
+                        com.app.assistant.common.RedactingLogger.i("SpeechRecognizerManager", "Pipeline initialized but mic is muted. Not starting AudioRecord.")
                         stateMachine.onUserStartedListening()
                     } else {
                         if (audioProcessor.start()) {
                             stateMachine.onUserStartedListening()
-                        } else {
+                        } else if (!audioErrorReported) {
                             withContext(Dispatchers.Main) {
-                                listener.onError(-1)
+                                voiceStateMachine?.onError()
+                                dispatchError(
+                                    listener,
+                                    SpeechRecognizer.ERROR_AUDIO,
+                                    "Microphone unavailable or busy. Please try again."
+                                )
                             }
                         }
                     }
                 }
             } catch (e: Exception) {
-                Log.e("SpeechRecognizerManager", "Error starting 3-layer pipeline", e)
+                com.app.assistant.common.RedactingLogger.e("SpeechRecognizerManager", "Error starting 3-layer pipeline", e)
                 withContext(Dispatchers.Main) {
-                    listener.onError(-1)
+                    voiceStateMachine?.onError()
+                    dispatchError(
+                        listener,
+                        SpeechRecognizer.ERROR_CLIENT,
+                        "Could not start voice pipeline: ${e.message ?: "unknown error"}"
+                    )
                 }
             }
         }
@@ -355,6 +428,8 @@ class SpeechRecognizerManager(
         val currentListener = activeListener ?: return
         val mode = settingsRepository.getSttMode()
         var text = ""
+        var errorCode: Int? = null
+        var errorMessage: String? = null
 
         try {
             if (mode == SttMode.PARAKEET || mode == SttMode.HYBRID || mode == SttMode.NATIVE) {
@@ -366,28 +441,49 @@ class SpeechRecognizerManager(
                     text = recognizer.getResult(stream).text.trim()
                     stream.release()
                 } else {
-                    Log.e("SpeechRecognizerManager", "Offline recognizer not initialized")
+                    com.app.assistant.common.RedactingLogger.e("SpeechRecognizerManager", "Offline recognizer not initialized")
+                    errorCode = SpeechRecognizer.ERROR_CLIENT
+                    errorMessage = "Offline Parakeet speech model is not ready. Switch to Native STT or re-download in Settings."
                 }
             } else if (mode == SttMode.API) {
-                // Convert float samples back to short samples for WAV encoding
-                val shortSamples = ShortArray(samples.size) {
-                    (samples[it] * 32767.0f).toInt().coerceIn(-32768, 32767).toShort()
+                val apiKey = com.app.assistant.config.SpeechConfig.GroqWhisper.getApiKey(settingsRepository)
+                if (apiKey.isBlank()) {
+                    errorCode = SpeechRecognizer.ERROR_CLIENT
+                    errorMessage = "Groq Whisper API key is missing. Add it in AI Provider settings or switch STT mode."
+                } else {
+                    // Convert float samples back to short samples for WAV encoding
+                    val shortSamples = ShortArray(samples.size) {
+                        (samples[it] * 32767.0f).toInt().coerceIn(-32768, 32767).toShort()
+                    }
+                    val wavBytes = getWavBytes(shortSamples, 16000)
+                    text = transcribeWithGroq(wavBytes)
                 }
-                val wavBytes = getWavBytes(shortSamples, 16000)
-                text = transcribeWithGroq(wavBytes)
             }
 
             withContext(Dispatchers.Main) {
-                if (text.isNotEmpty()) {
-                    currentListener.onResults(text)
-                } else {
-                    currentListener.onError(SpeechRecognizer.ERROR_NO_MATCH)
+                when {
+                    errorCode != null -> {
+                        voiceStateMachine?.onError()
+                        dispatchError(currentListener, errorCode, errorMessage)
+                    }
+                    text.isNotEmpty() -> {
+                        currentListener.onResults(text)
+                    }
+                    else -> {
+                        voiceStateMachine?.onError()
+                        dispatchError(currentListener, SpeechRecognizer.ERROR_NO_MATCH)
+                    }
                 }
             }
         } catch (e: Exception) {
-            Log.e("SpeechRecognizerManager", "Transcription failed", e)
+            com.app.assistant.common.RedactingLogger.e("SpeechRecognizerManager", "Transcription failed", e)
             withContext(Dispatchers.Main) {
-                currentListener.onError(-1)
+                voiceStateMachine?.onError()
+                dispatchError(
+                    currentListener,
+                    SpeechRecognizer.ERROR_SERVER,
+                    "Transcription failed: ${e.message ?: "Please try again."}"
+                )
             }
         } finally {
             if (!isHandsFreeMode) {
@@ -411,13 +507,13 @@ class SpeechRecognizerManager(
         try {
             cleanupSpeechRecognizer()
             if (isMicMuted) {
-                Log.i("SpeechRecognizerManager", "startNativeListening: mic is muted, not starting SpeechRecognizer")
+                com.app.assistant.common.RedactingLogger.i("SpeechRecognizerMgr", "startNativeListening skipped: mic muted.")
                 return
             }
 
-            audioManager.mode = AudioManager.MODE_IN_CALL
-            audioManager.isBluetoothScoOn = true
-            audioManager.startBluetoothSco()
+            val mySession = activeSessionSeq.incrementAndGet()
+            requestTransientAudioFocus()
+            audioRoutingHelper.activate(preferSpeakerphone = false)
 
             val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
             speechRecognizer = recognizer
@@ -429,42 +525,88 @@ class SpeechRecognizerManager(
             }
 
             recognizer.setRecognitionListener(object : RecognitionListener {
+                private fun isCurrentSession(): Boolean =
+                    mySession == activeSessionSeq.get() && mySession != deliveredSessionSeq
+
                 override fun onReadyForSpeech(bundle: Bundle?) {
+                    if (!isCurrentSession()) return
                     listener.onReadyForSpeech()
                 }
 
                 override fun onBeginningOfSpeech() {
+                    if (!isCurrentSession()) return
                     speechStartTimestamp = System.currentTimeMillis()
                     isListening = true
+                    if (isTtsSpeaking) {
+                        isTtsSpeaking = false
+                        onBargeInRequested?.invoke()
+                    }
                     listener.onBeginningOfSpeech()
                 }
 
                 override fun onRmsChanged(v: Float) {
-                    val normalized = ((v + 2f) / 12f).coerceIn(0f, 1f)
-                    listener.onAudioLevelChanged(normalized)
+                    if (!isCurrentSession()) return
+                    val now = System.currentTimeMillis()
+                    if (now - lastAudioLevelDispatchMs >= AUDIO_LEVEL_THROTTLE_MS) {
+                        lastAudioLevelDispatchMs = now
+                        val normalized = ((v + 2f) / 12f).coerceIn(0f, 1f)
+                        listener.onAudioLevelChanged(normalized)
+                    }
                 }
                 override fun onBufferReceived(bytes: ByteArray?) {}
 
                 override fun onEndOfSpeech() {
+                    if (!isCurrentSession()) return
                     isListening = false
                     listener.onEndOfSpeech()
                 }
 
                 override fun onError(errorCode: Int) {
+                    if (!isCurrentSession()) {
+                        com.app.assistant.common.RedactingLogger.i(
+                            "SpeechRecognizerMgr",
+                            "Dropped duplicate/stale onError code=$errorCode session=$mySession."
+                        )
+                        return
+                    }
+                    deliveredSessionSeq = mySession
                     isListening = false
-                    listener.onError(errorCode)
+                    com.app.assistant.common.RedactingLogger.i(
+                        "SpeechRecognizerMgr",
+                        "native onError code=$errorCode session=$mySession handsFree=$isHandsFreeMode (mic stopped)."
+                    )
                     stopBluetoothSco()
+                    dispatchError(listener, errorCode)
                 }
 
                 override fun onResults(bundle: Bundle?) {
+                    if (!isCurrentSession()) {
+                        com.app.assistant.common.RedactingLogger.i(
+                            "SpeechRecognizerMgr",
+                            "Dropped duplicate/stale onResults session=$mySession."
+                        )
+                        return
+                    }
+                    deliveredSessionSeq = mySession
                     isListening = false
-                    val recognizedText = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.get(0) ?: ""
-                    listener.onResults(recognizedText)
+                    val recognizedText = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                    val wakeRes = com.app.assistant.voice.WakePhraseDetector.analyze(recognizedText)
+                    val wakeLabel = when (wakeRes) {
+                        is com.app.assistant.voice.WakePhraseResult.BareWakePhrase -> "bare(${wakeRes.matchMethod})"
+                        is com.app.assistant.voice.WakePhraseResult.WakePhraseWithCommand -> "with_cmd(${wakeRes.matchMethod})"
+                        is com.app.assistant.voice.WakePhraseResult.NoMatch -> "none"
+                    }
+                    com.app.assistant.common.RedactingLogger.i(
+                        "SpeechRecognizerMgr",
+                        "native onResults session=$mySession len=${recognizedText.length} wake=$wakeLabel handsFree=$isHandsFreeMode."
+                    )
                     stopBluetoothSco()
+                    listener.onResults(recognizedText)
                 }
 
-                override fun onPartialResults(bundle: Bundle) {
-                    val recognizedText = bundle.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.get(0) ?: ""
+                override fun onPartialResults(bundle: Bundle?) {
+                    if (!isCurrentSession()) return
+                    val recognizedText = bundle?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
                     listener.onPartialResults(recognizedText)
                 }
 
@@ -473,23 +615,63 @@ class SpeechRecognizerManager(
 
             recognizer.startListening(speechRecognizerIntent)
         } catch (e: Exception) {
-            Log.e("SpeechRecognizerManager", "Error starting native speech recognition", e)
+            com.app.assistant.common.RedactingLogger.e("SpeechRecognizerManager", "Error starting native speech recognition", e)
             stopBluetoothSco()
-            listener.onError(-1)
+            dispatchError(
+                listener,
+                SpeechRecognizer.ERROR_CLIENT,
+                "Speech recognition unavailable on this device."
+            )
+        }
+    }
+
+    private fun requestTransientAudioFocus() {
+        if (hasAudioFocus) return
+        try {
+            val result = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                val attrs = android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+                val req = android.media.AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
+                    .setAudioAttributes(attrs)
+                    .setOnAudioFocusChangeListener(audioFocusChangeListener)
+                    .build()
+                audioFocusRequest = req
+                audioManager.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.requestAudioFocus(
+                    audioFocusChangeListener,
+                    AudioManager.STREAM_VOICE_CALL,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE
+                )
+            }
+            hasAudioFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        } catch (e: Exception) {
+            com.app.assistant.common.RedactingLogger.w("SpeechRecognizerMgr", "Audio focus request failed", e)
+        }
+    }
+
+    private fun abandonTransientAudioFocus() {
+        if (!hasAudioFocus) return
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+                audioFocusRequest = null
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.abandonAudioFocus(audioFocusChangeListener)
+            }
+        } catch (_: Exception) {
+        } finally {
+            hasAudioFocus = false
         }
     }
 
     private fun stopBluetoothSco() {
-        try {
-            audioManager.stopBluetoothSco()
-            audioManager.isBluetoothScoOn = false
-            audioManager.isSpeakerphoneOn = false
-            if (audioManager.mode == AudioManager.MODE_IN_CALL || audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
-                audioManager.mode = AudioManager.MODE_NORMAL
-            }
-        } catch (e: Exception) {
-            Log.e("SpeechRecognizerManager", "Error stopping Bluetooth SCO", e)
-        }
+        audioRoutingHelper.release()
+        abandonTransientAudioFocus()
     }
 
     private fun stopPipeline() {
@@ -506,7 +688,7 @@ class SpeechRecognizerManager(
     fun setMicMuted(muted: Boolean) {
         if (isMicMuted == muted) return
         isMicMuted = muted
-        Log.i("SpeechRecognizerManager", "setMicMuted changed to $muted")
+        com.app.assistant.common.RedactingLogger.i("SpeechRecognizerManager", "setMicMuted changed to $muted")
         
         if (muted) {
             stopMicAccess()
@@ -516,7 +698,7 @@ class SpeechRecognizerManager(
     }
 
     private fun stopMicAccess() {
-        Log.i("SpeechRecognizerManager", "stopMicAccess: making microphone unavailable")
+        com.app.assistant.common.RedactingLogger.i("SpeechRecognizerManager", "stopMicAccess: making microphone unavailable")
         audioHygieneProcessor?.stop()
         
         speechRecognizer?.let {
@@ -527,7 +709,7 @@ class SpeechRecognizerManager(
     }
 
     private fun resumeMicAccess() {
-        Log.i("SpeechRecognizerManager", "resumeMicAccess: resuming microphone access")
+        com.app.assistant.common.RedactingLogger.i("SpeechRecognizerManager", "resumeMicAccess: resuming microphone access")
         val listener = activeListener ?: return
         
         if (isHandsFreeMode) {
@@ -539,7 +721,12 @@ class SpeechRecognizerManager(
                         stateMachine.onUserStartedListening()
                     } else {
                         scope.launch(Dispatchers.Main) {
-                            listener.onError(-1)
+                            stateMachine.onError()
+                            dispatchError(
+                                listener,
+                                SpeechRecognizer.ERROR_AUDIO,
+                                "Microphone could not be resumed."
+                            )
                         }
                     }
                 }
@@ -554,7 +741,9 @@ class SpeechRecognizerManager(
     }
 
     fun stop() {
-        Log.i("SpeechRecognizerManager", "[Listening] Stop Listening requested manually")
+        com.app.assistant.common.RedactingLogger.i("SpeechRecognizerManager", "[Listening] Stop Listening requested manually")
+        activeSessionSeq.incrementAndGet()
+        isListening = false
         voiceStateMachine?.onUserStoppedListening()
         stopPipeline()
         cleanupSpeechRecognizer()
@@ -569,20 +758,20 @@ class SpeechRecognizerManager(
     }
 
     fun destroy() {
-        Log.i("SpeechRecognizerManager", "[Listening] destroy() requested")
+        com.app.assistant.common.RedactingLogger.i("SpeechRecognizerManager", "[Listening] destroy() requested")
         context.unregisterComponentCallbacks(componentCallbacks)
         stop()
         
         vad?.let {
             it.release()
             vad = null
-            Log.i("SpeechRecognizerManager", "[Silero VAD] Released/Stopped")
+            com.app.assistant.common.RedactingLogger.i("SpeechRecognizerManager", "[Silero VAD] Released/Stopped")
         }
         
         offlineRecognizer?.let {
             it.release()
             offlineRecognizer = null
-            Log.i("SpeechRecognizerManager", "[Parakeet Recognizer] Released/Stopped")
+            com.app.assistant.common.RedactingLogger.i("SpeechRecognizerManager", "[Parakeet Recognizer] Released/Stopped")
         }
     }
 
@@ -685,5 +874,9 @@ class SpeechRecognizerManager(
             sum += sample * sample
         }
         return kotlin.math.sqrt(sum / samples.size)
+    }
+
+    companion object {
+        private const val AUDIO_LEVEL_THROTTLE_MS = 60L
     }
 }

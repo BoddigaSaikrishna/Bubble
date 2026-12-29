@@ -26,7 +26,7 @@ class SetAlarmUseCase(private val resourceProvider: ResourceProvider) {
                 onSuccess(action)
             }
         } catch (e: Exception) {
-            System.err.println("Error setting alarm: ${e.message}")
+            com.app.assistant.common.RedactingLogger.e("SetAlarmUseCase", "Error setting alarm: ${e.message}")
             onFailure(resourceProvider.getString("generic_error"))
         }
     }

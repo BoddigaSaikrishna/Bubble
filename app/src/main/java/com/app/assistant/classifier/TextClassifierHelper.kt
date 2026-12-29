@@ -2,7 +2,6 @@ package com.app.assistant.classifier
 
 import android.content.Context
 import android.os.SystemClock
-import android.util.Log
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.text.textclassifier.TextClassifier
 import com.google.mediapipe.tasks.text.textclassifier.TextClassifierResult
@@ -40,7 +39,7 @@ class TextClassifierHelper(
             listener.onError(
                 "Text classifier failed to initialize. See error logs for details"
             )
-            Log.e(
+            com.app.assistant.common.RedactingLogger.e(
                 TAG,
                 "Text classifier failed to load the task with error: " + e.message,
                 e
@@ -74,7 +73,7 @@ class TextClassifierHelper(
 
                 listener.onResult(results, inferenceTime, text, itemId, loadingItemId, speak)
             } catch (e: Exception) {
-                Log.e(TAG, "Error running classification: ${e.message}", e)
+                com.app.assistant.common.RedactingLogger.e(TAG, "Error running classification: ${e.message}", e)
                 listener.onError("Classification failed: ${e.message}", itemId, loadingItemId, speak)
             }
         }
@@ -84,7 +83,7 @@ class TextClassifierHelper(
         try {
             executor.shutdown()
         } catch (e: Exception) {
-            Log.e(TAG, "Error shutting down executor", e)
+            com.app.assistant.common.RedactingLogger.e(TAG, "Error shutting down executor", e)
         }
     }
 

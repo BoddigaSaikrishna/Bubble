@@ -124,6 +124,12 @@ fun AiProviderConfigScreen(
     val isAutoDetecting by settingsViewModel.isAutoDetecting.collectAsState()
     val autoDetectStatus by settingsViewModel.autoDetectStatus.collectAsState()
     val autoDetectSuccess by settingsViewModel.autoDetectSuccess.collectAsState()
+    val ollamaUrl by settingsViewModel.ollamaUrl.collectAsState()
+    val isAutoFailoverEnabled by settingsViewModel.isAutoFailoverEnabled.collectAsState()
+    val allowLocalToCloudFailover by settingsViewModel.allowLocalToCloudFailover.collectAsState()
+    val configuredProviders = remember(provider, apiKey, model, ollamaUrl, customUrl) {
+        settingsViewModel.getConfiguredAiProviders()
+    }
 
     LaunchedEffect(Unit) {
         settingsViewModel.resetVerificationState()
@@ -392,6 +398,97 @@ fun AiProviderConfigScreen(
                 }
 
                 // Custom / Local Endpoint Details
+                if (provider == LlmProvider.OLLAMA) {
+                    BubblyGlassCard(accentColor = BubblyColors.HyperViolet) {
+                        BubblySectionHeader(
+                            title = "Ollama Server Endpoint",
+                            subtitle = "Required before Ollama is marked configured",
+                            icon = Icons.Default.SettingsEthernet
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        OutlinedTextField(
+                            value = ollamaUrl,
+                            onValueChange = {
+                                settingsViewModel.updateOllamaUrl(it)
+                                settingsViewModel.resetVerificationState()
+                            },
+                            label = { Text("Ollama Chat Endpoint URL") },
+                            placeholder = { Text("e.g. http://10.0.2.2:11434/api/chat") },
+                            supportingText = {
+                                val ok = com.app.assistant.ai.ProviderConfigEvaluator.isOllamaConfigured(ollamaUrl, model)
+                                Text(
+                                    text = if (ok) "Configured" else "Not configured — enter a valid server URL and model",
+                                    color = if (ok) BubblyColors.EmeraldSuccess else BubblyColors.AmberWarning
+                                )
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        BubblySecondaryButton(
+                            text = "Use Emulator Default (10.0.2.2:11434)",
+                            onClick = {
+                                settingsViewModel.updateOllamaUrl(LlmProvider.OLLAMA.defaultUrl)
+                                if (model.isBlank()) {
+                                    model = LlmProvider.OLLAMA.defaultModel
+                                    settingsViewModel.updateLlmModel(model)
+                                }
+                                settingsViewModel.resetVerificationState()
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+
+                // Multi-Provider Failover Safety Card
+                BubblyGlassCard(accentColor = BubblyColors.ElectricBlue) {
+                    BubblySectionHeader(
+                        title = "Safe Multi-Provider Failover",
+                        subtitle = "Uses only providers you have explicitly configured",
+                        icon = Icons.Default.CloudDone
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = if (configuredProviders.isEmpty()) {
+                            "Configured providers: None"
+                        } else {
+                            "Configured providers: ${configuredProviders.joinToString(", ") { it.displayName }}"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = BubblyColors.TextSecondary
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Auto-failover on outage/rate limit", style = MaterialTheme.typography.bodyMedium, color = BubblyColors.TextPrimary)
+                            Text("Switches only on timeout, network, HTTP 429, or 5xx before output starts.", style = MaterialTheme.typography.bodySmall, color = BubblyColors.TextSecondary)
+                        }
+                        androidx.compose.material3.Switch(
+                            checked = isAutoFailoverEnabled,
+                            onCheckedChange = { settingsViewModel.updateAutoProviderFailoverEnabled(it) }
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Allow local Ollama to fall back to cloud", style = MaterialTheme.typography.bodyMedium, color = BubblyColors.TextPrimary)
+                            Text("Off by default so local prompts never silently leave your device/LAN.", style = MaterialTheme.typography.bodySmall, color = BubblyColors.TextSecondary)
+                        }
+                        androidx.compose.material3.Switch(
+                            checked = allowLocalToCloudFailover,
+                            enabled = isAutoFailoverEnabled,
+                            onCheckedChange = { settingsViewModel.updateAllowLocalToCloudFailoverEnabled(it) }
+                        )
+                    }
+                }
+
                 if (provider == LlmProvider.CUSTOM) {
                     BubblyGlassCard(accentColor = BubblyColors.HyperViolet) {
                         BubblySectionHeader(

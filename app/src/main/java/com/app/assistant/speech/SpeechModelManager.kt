@@ -1,7 +1,7 @@
 package com.app.assistant.speech
 
 import android.content.Context
-import android.util.Log
+import com.app.assistant.common.RedactingLogger
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -18,66 +18,60 @@ class SpeechModelManager(private val context: Context) {
 
     data class ModelFileDesc(
         val url: String,
-        val localName: String
+        val localName: String,
+        val expectedSizeBytes: Long,
+        val expectedSha256: String
     )
 
-    private val modelFiles = listOf(
-        ModelFileDesc(
-            url = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/main/encoder.int8.onnx",
-            localName = "parakeet-encoder.onnx"
-        ),
-        ModelFileDesc(
-            url = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/main/decoder.int8.onnx",
-            localName = "parakeet-decoder.onnx"
-        ),
-        ModelFileDesc(
-            url = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/main/joiner.int8.onnx",
-            localName = "parakeet-joiner.onnx"
-        ),
-        ModelFileDesc(
-            url = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/main/tokens.txt",
-            localName = "parakeet-tokens.txt"
-        ),
-        ModelFileDesc(
-            url = "https://huggingface.co/csukuangfj/vad/resolve/main/silero_vad.onnx",
-            localName = "silero_vad.onnx"
-        )
-    )
+    private val modelFiles = OFFICIAL_MODEL_FILES
 
     private var currentCall: okhttp3.Call? = null
     private val isCancelled = AtomicBoolean(false)
 
+    // In-memory memoized verification stamp (localName -> "size:lastModified") to avoid re-hashing 652 MB per utterance.
+    private val verifiedFileStamps = mutableMapOf<String, String>()
+
     fun getModelDirectory(): File = modelDir
 
     fun isModelDownloaded(): Boolean {
-        if (!modelDir.exists()) return false
-
-        val allFilesExistAndNonEmpty = modelFiles.all { fileDesc ->
+        if (!modelDir.exists() || !markerFile.exists()) return false
+        return modelFiles.all { fileDesc ->
             val file = File(modelDir, fileDesc.localName)
-            file.exists() && file.length() > 0
+            file.exists() && file.length() == fileDesc.expectedSizeBytes
         }
-        if (!allFilesExistAndNonEmpty) return false
+    }
 
-        // If marker file exists, model is fully and reliably downloaded
-        if (markerFile.exists()) return true
-
-        // Backward compatibility / migration:
-        // If files already exist with substantial size (encoder > 100 MB), auto-create marker file
-        val encoder = File(modelDir, "parakeet-encoder.onnx")
-        if (encoder.length() > 100 * 1024 * 1024L) {
-            try {
-                markerFile.writeText("version=1\ntimestamp=${System.currentTimeMillis()}\n")
-                return true
-            } catch (e: Exception) {
-                Log.w("SpeechModelManager", "Could not write .installed marker file", e)
-                return true
+    /**
+     * Verifies exact byte length and SHA-256 digest of every Parakeet + Silero VAD file against
+     * official HuggingFace LFS metadata before loading into Sherpa-ONNX.
+     */
+    @Synchronized
+    fun validateInstalledModel(): Boolean {
+        if (!modelDir.exists()) return false
+        for (fileDesc in modelFiles) {
+            val file = File(modelDir, fileDesc.localName)
+            if (!file.exists() || file.length() != fileDesc.expectedSizeBytes) {
+                verifiedFileStamps.remove(fileDesc.localName)
+                RedactingLogger.e("SpeechModelManager", "Integrity check failed (size mismatch) for ${fileDesc.localName}")
+                return false
             }
+            val stamp = "${file.length()}:${file.lastModified()}"
+            if (verifiedFileStamps[fileDesc.localName] == stamp) {
+                continue
+            }
+            val sha = computeSha256(file)
+            if (!sha.equals(fileDesc.expectedSha256, ignoreCase = true)) {
+                verifiedFileStamps.remove(fileDesc.localName)
+                RedactingLogger.e("SpeechModelManager", "Integrity check failed (SHA-256 mismatch) for ${fileDesc.localName}")
+                return false
+            }
+            verifiedFileStamps[fileDesc.localName] = stamp
         }
-
-        return false
+        return true
     }
 
     fun deleteLocalModel(): Boolean {
+        verifiedFileStamps.clear()
         if (!modelDir.exists()) return true
         var allDeleted = true
         if (markerFile.exists()) {
@@ -116,37 +110,26 @@ class SpeechModelManager(private val context: Context) {
                     modelDir.mkdirs()
                 }
 
-                // Query total expected size dynamically from server headers or local files
-                var totalBytes = 0L
-                for (fileDesc in modelFiles) {
-                    val targetFile = File(modelDir, fileDesc.localName)
-                    if (markerFile.exists() && targetFile.exists() && targetFile.length() > 0) {
-                        totalBytes += targetFile.length()
-                    } else {
-                        try {
-                            val headReq = Request.Builder().url(fileDesc.url).head().build()
-                            client.newCall(headReq).execute().use { resp ->
-                                totalBytes += resp.header("Content-Length")?.toLongOrNull() ?: 0L
-                            }
-                        } catch (e: Exception) {
-                            // If HEAD fails, progress can adapt dynamically
-                        }
-                    }
-                }
+                // Compute total expected size from pinned metadata
+                val totalBytes = modelFiles.sumOf { it.expectedSizeBytes }
 
                 var cumulativeDownloaded = 0L
 
                 for (fileDesc in modelFiles) {
                     val targetFile = File(modelDir, fileDesc.localName)
-                    
-                    // If model is already marked installed and this file is valid, skip it
-                    if (markerFile.exists() && targetFile.exists() && targetFile.length() > 0) {
+
+                    // Skip if file already matches pinned size and SHA-256
+                    if (targetFile.exists() &&
+                        targetFile.length() == fileDesc.expectedSizeBytes &&
+                        computeSha256(targetFile).equals(fileDesc.expectedSha256, ignoreCase = true)
+                    ) {
+                        verifiedFileStamps[fileDesc.localName] = "${targetFile.length()}:${targetFile.lastModified()}"
                         cumulativeDownloaded += targetFile.length()
                         onProgress(cumulativeDownloaded, totalBytes)
                         continue
                     }
 
-                    // Otherwise, download it
+                    // Otherwise, download and stream-verify SHA-256
                     val tmpFile = File(modelDir, "${fileDesc.localName}.tmp")
                     if (tmpFile.exists()) {
                         tmpFile.delete()
@@ -163,43 +146,50 @@ class SpeechModelManager(private val context: Context) {
                         throw IOException("Download cancelled by user")
                     }
 
-                    val response = call.execute()
-                    if (!response.isSuccessful) {
-                        throw IOException("Failed to download ${fileDesc.localName}: HTTP ${response.code}")
-                    }
+                    val digest = java.security.MessageDigest.getInstance("SHA-256")
+                    call.execute().use { response ->
+                        if (!response.isSuccessful) {
+                            throw IOException("Failed to download ${fileDesc.localName}: HTTP ${response.code}")
+                        }
 
-                    val responseBody = response.body ?: throw IOException("Empty response body for ${fileDesc.localName}")
-                    val fileLength = responseBody.contentLength()
-                    if (totalBytes == 0L && fileLength > 0) {
-                        totalBytes = fileLength
-                    }
+                        val responseBody = response.body ?: throw IOException("Empty response body for ${fileDesc.localName}")
 
-                    responseBody.byteStream().use { inputStream ->
-                        FileOutputStream(tmpFile).use { outputStream ->
-                            val buffer = ByteArray(1024 * 64) // 64kb buffer
-                            var bytesRead: Int
-                            var fileDownloaded = 0L
+                        responseBody.byteStream().use { inputStream ->
+                            FileOutputStream(tmpFile).use { outputStream ->
+                                val buffer = ByteArray(1024 * 64) // 64kb buffer
+                                var bytesRead: Int
+                                var fileDownloaded = 0L
 
-                            while (inputStream.read(buffer).also { bytesRead = it } != -1) {
-                                if (isCancelled.get()) {
-                                    throw IOException("Download cancelled by user")
+                                while (inputStream.read(buffer).also { bytesRead = it } != -1) {
+                                    if (isCancelled.get()) {
+                                        throw IOException("Download cancelled by user")
+                                    }
+                                    outputStream.write(buffer, 0, bytesRead)
+                                    digest.update(buffer, 0, bytesRead)
+                                    fileDownloaded += bytesRead
+                                    onProgress(cumulativeDownloaded + fileDownloaded, totalBytes)
                                 }
-                                outputStream.write(buffer, 0, bytesRead)
-                                fileDownloaded += bytesRead
-                                onProgress(cumulativeDownloaded + fileDownloaded, totalBytes)
+                                outputStream.flush()
                             }
-                            outputStream.flush()
                         }
                     }
-                    response.close()
 
                     if (isCancelled.get()) {
                         throw IOException("Download cancelled by user")
                     }
 
-                    // Rename tmp to actual
+                    val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                    if (tmpFile.length() != fileDesc.expectedSizeBytes ||
+                        !actualSha.equals(fileDesc.expectedSha256, ignoreCase = true)
+                    ) {
+                        tmpFile.delete()
+                        throw IOException("Integrity check failed for ${fileDesc.localName} (size or SHA-256 mismatch).")
+                    }
+
+                    // Rename verified tmp file to actual
                     val renamed = tmpFile.renameTo(targetFile) || (targetFile.delete() && tmpFile.renameTo(targetFile))
                     if (renamed) {
+                        verifiedFileStamps[fileDesc.localName] = "${targetFile.length()}:${targetFile.lastModified()}"
                         cumulativeDownloaded += targetFile.length()
                         onProgress(cumulativeDownloaded, totalBytes)
                     } else {
@@ -207,15 +197,15 @@ class SpeechModelManager(private val context: Context) {
                     }
                 }
 
-                // All files successfully downloaded: write marker file
-                markerFile.writeText("version=1\ntimestamp=${System.currentTimeMillis()}\n")
+                // All files successfully downloaded and SHA-256 verified: write marker file
+                markerFile.writeText("version=2\nsha256_verified=true\ntimestamp=${System.currentTimeMillis()}\n")
 
                 currentCall = null
                 onComplete(true, null)
 
             } catch (e: java.lang.Exception) {
                 currentCall = null
-                Log.e("SpeechModelManager", "Error downloading speech models", e)
+                RedactingLogger.e("SpeechModelManager", "Error downloading speech models", e)
                 
                 // Clean up any remaining .tmp files
                 modelFiles.forEach { fileDesc ->
@@ -235,5 +225,53 @@ class SpeechModelManager(private val context: Context) {
         isCancelled.set(true)
         currentCall?.cancel()
         currentCall = null
+    }
+
+    private fun computeSha256(file: File): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            var read: Int
+            while (input.read(buffer).also { read = it } != -1) {
+                digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    companion object {
+        // Verified against official HuggingFace LFS pointers (csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8 & csukuangfj/vad).
+        val OFFICIAL_MODEL_FILES = listOf(
+            ModelFileDesc(
+                url = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/main/encoder.int8.onnx",
+                localName = "parakeet-encoder.onnx",
+                expectedSizeBytes = 652_282_309L,
+                expectedSha256 = "928beda4b0aeebed5f577a60d7047a798228073fc3d32782ed3e7526f5760353"
+            ),
+            ModelFileDesc(
+                url = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/main/decoder.int8.onnx",
+                localName = "parakeet-decoder.onnx",
+                expectedSizeBytes = 7_257_753L,
+                expectedSha256 = "4d097bae3bac5c96018d5293ba39f1b657296102b142affda40378f38b020f41"
+            ),
+            ModelFileDesc(
+                url = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/main/joiner.int8.onnx",
+                localName = "parakeet-joiner.onnx",
+                expectedSizeBytes = 1_739_080L,
+                expectedSha256 = "77a29f3e5ac7d37074e0af465391b80f314015d5b97f0f90c6c7767f1d56f428"
+            ),
+            ModelFileDesc(
+                url = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/resolve/main/tokens.txt",
+                localName = "parakeet-tokens.txt",
+                expectedSizeBytes = 9_384L,
+                expectedSha256 = "ec182b70dd42113aff6c5372c75cac58c952443eb22322f57bbd7f53977d497d"
+            ),
+            ModelFileDesc(
+                url = "https://huggingface.co/csukuangfj/vad/resolve/main/silero_vad.onnx",
+                localName = "silero_vad.onnx",
+                expectedSizeBytes = 1_807_522L,
+                expectedSha256 = "a35ebf52fd3ce5f1469b2a36158dba761bc47b973ea3382b3186ca15b1f5af28"
+            )
+        )
     }
 }

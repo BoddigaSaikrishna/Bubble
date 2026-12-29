@@ -10,7 +10,6 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
-import android.util.Log
 import androidx.core.app.ActivityCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,9 +21,11 @@ class AudioHygieneProcessor(
     private val context: Context,
     private val scope: CoroutineScope,
     private val isHandsFree: Boolean,
+    private val useVoiceCommunicationRouting: Boolean = true,
+    private val onError: ((String) -> Unit)? = null,
     private val onSamplesReady: (FloatArray) -> Unit
 ) {
-    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val audioRoutingHelper = AudioRoutingHelper(context)
     private var audioRecord: AudioRecord? = null
     private var recordingJob: Job? = null
     
@@ -37,20 +38,37 @@ class AudioHygieneProcessor(
 
     fun start(): Boolean {
         if (ActivityCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            Log.e("AudioHygieneProcessor", "RECORD_AUDIO permission not granted")
+            com.app.assistant.common.RedactingLogger.e("AudioHygieneProcessor", "RECORD_AUDIO permission not granted")
+            onError?.invoke("Microphone permission is required.")
             return false
         }
 
         try {
-            setupAudioRouting()
+            if (useVoiceCommunicationRouting) {
+                setupAudioRouting()
+            }
 
             val sampleRate = 16000
             val channelConfig = AudioFormat.CHANNEL_IN_MONO
             val audioFormat = AudioFormat.ENCODING_PCM_16BIT
-            val bufferSize = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
+            val minBufferSize = AudioRecord.getMinBufferSize(sampleRate, channelConfig, audioFormat)
+            if (minBufferSize <= 0) {
+                val msg = "Audio hardware rejected 16 kHz mono capture configuration."
+                com.app.assistant.common.RedactingLogger.e("AudioHygieneProcessor", msg)
+                if (useVoiceCommunicationRouting) stopRouting()
+                onError?.invoke(msg)
+                return false
+            }
+            val bufferSize = maxOf(minBufferSize * 2, 2048)
+
+            val audioSource = if (useVoiceCommunicationRouting) {
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION
+            } else {
+                MediaRecorder.AudioSource.VOICE_RECOGNITION
+            }
 
             val record = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                audioSource,
                 sampleRate,
                 channelConfig,
                 audioFormat,
@@ -58,8 +76,14 @@ class AudioHygieneProcessor(
             )
 
             if (record.state != AudioRecord.STATE_INITIALIZED) {
-                Log.e("AudioHygieneProcessor", "Failed to initialize AudioRecord")
-                stopRouting()
+                val msg = "Failed to initialize microphone. Another app may be using it."
+                com.app.assistant.common.RedactingLogger.e("AudioHygieneProcessor", msg)
+                try {
+                    record.release()
+                } catch (_: Exception) {
+                }
+                if (useVoiceCommunicationRouting) stopRouting()
+                onError?.invoke(msg)
                 return false
             }
 
@@ -70,33 +94,55 @@ class AudioHygieneProcessor(
             enableSystemAudioEffects(sessionId)
 
             record.startRecording()
+            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                val msg = "Microphone failed to enter recording state."
+                com.app.assistant.common.RedactingLogger.e("AudioHygieneProcessor", msg)
+                cleanResources()
+                onError?.invoke(msg)
+                return false
+            }
             isRecording = true
 
             recordingJob = scope.launch(Dispatchers.IO) {
                 val buffer = ShortArray(512)
                 while (isRecording) {
                     val read = record.read(buffer, 0, buffer.size)
-                    if (read > 0) {
-                        // Convert Short samples to Float samples in range [-1.0, 1.0]
-                        val floatSamples = FloatArray(read) { buffer[it] / 32768.0f }
-                        onSamplesReady(floatSamples)
+                    when {
+                        read > 0 -> {
+                            // Convert Short samples to Float samples in range [-1.0, 1.0]
+                            val floatSamples = FloatArray(read) { buffer[it] / 32768.0f }
+                            onSamplesReady(floatSamples)
+                        }
+                        read == AudioRecord.ERROR_INVALID_OPERATION ||
+                            read == AudioRecord.ERROR_BAD_VALUE ||
+                            read == AudioRecord.ERROR_DEAD_OBJECT -> {
+                            val msg = when (read) {
+                                AudioRecord.ERROR_DEAD_OBJECT -> "Microphone stream disconnected."
+                                AudioRecord.ERROR_INVALID_OPERATION -> "Microphone read invalid operation."
+                                else -> "Microphone read error (code $read)."
+                            }
+                            com.app.assistant.common.RedactingLogger.e("AudioHygieneProcessor", msg)
+                            isRecording = false
+                            onError?.invoke(msg)
+                            break
+                        }
                     }
-                    //delay(10)
                 }
             }
 
-            Log.i("AudioHygieneProcessor", "Audio recording started successfully.")
+            com.app.assistant.common.RedactingLogger.i("AudioHygieneProcessor", "Audio recording started successfully.")
             return true
 
         } catch (e: Exception) {
-            Log.e("AudioHygieneProcessor", "Error starting audio recording", e)
+            com.app.assistant.common.RedactingLogger.e("AudioHygieneProcessor", "Error starting audio recording", e)
             cleanResources()
+            onError?.invoke("Unable to start microphone: ${e.message ?: "unknown error"}")
             return false
         }
     }
 
     fun stop() {
-        Log.i("AudioHygieneProcessor", "Stopping audio recording.")
+        com.app.assistant.common.RedactingLogger.i("AudioHygieneProcessor", "Stopping audio recording.")
         isRecording = false
         recordingJob?.cancel()
         recordingJob = null
@@ -104,34 +150,11 @@ class AudioHygieneProcessor(
     }
 
     private fun setupAudioRouting() {
-        try {
-            if (isHandsFree) {
-                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-                audioManager.isSpeakerphoneOn = true
-                Log.d("AudioHygieneProcessor", "Audio routing set to Speakerphone (Hands-Free)")
-            } else {
-                audioManager.mode = AudioManager.MODE_IN_CALL
-                audioManager.isBluetoothScoOn = true
-                audioManager.startBluetoothSco()
-                Log.d("AudioHygieneProcessor", "Audio routing set to Bluetooth SCO")
-            }
-        } catch (e: Exception) {
-            Log.e("AudioHygieneProcessor", "Error setting up audio routing", e)
-        }
+        audioRoutingHelper.activate(preferSpeakerphone = isHandsFree)
     }
 
     private fun stopRouting() {
-        try {
-            audioManager.stopBluetoothSco()
-            audioManager.isBluetoothScoOn = false
-            audioManager.isSpeakerphoneOn = false
-            if (audioManager.mode == AudioManager.MODE_IN_CALL || audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
-                audioManager.mode = AudioManager.MODE_NORMAL
-            }
-            Log.d("AudioHygieneProcessor", "Audio routing reset to normal")
-        } catch (e: Exception) {
-            Log.e("AudioHygieneProcessor", "Error stopping audio routing", e)
-        }
+        audioRoutingHelper.release()
     }
 
     private fun enableSystemAudioEffects(audioSessionId: Int) {
@@ -140,13 +163,13 @@ class AudioHygieneProcessor(
             try {
                 echoCanceler = AcousticEchoCanceler.create(audioSessionId)?.apply {
                     enabled = true
-                    Log.d("AudioHygieneProcessor", "System AcousticEchoCanceler enabled on session $audioSessionId")
+                    com.app.assistant.common.RedactingLogger.d("AudioHygieneProcessor", "System AcousticEchoCanceler enabled on session $audioSessionId")
                 }
             } catch (e: Exception) {
-                Log.e("AudioHygieneProcessor", "Failed to create AcousticEchoCanceler", e)
+                com.app.assistant.common.RedactingLogger.e("AudioHygieneProcessor", "Failed to create AcousticEchoCanceler", e)
             }
         } else {
-            Log.w("AudioHygieneProcessor", "System AcousticEchoCanceler is not available on this device")
+            com.app.assistant.common.RedactingLogger.w("AudioHygieneProcessor", "System AcousticEchoCanceler is not available on this device")
         }
 
         // Noise Suppression
@@ -154,13 +177,13 @@ class AudioHygieneProcessor(
             try {
                 noiseSuppressor = NoiseSuppressor.create(audioSessionId)?.apply {
                     enabled = true
-                    Log.d("AudioHygieneProcessor", "System NoiseSuppressor enabled on session $audioSessionId")
+                    com.app.assistant.common.RedactingLogger.d("AudioHygieneProcessor", "System NoiseSuppressor enabled on session $audioSessionId")
                 }
             } catch (e: Exception) {
-                Log.e("AudioHygieneProcessor", "Failed to create NoiseSuppressor", e)
+                com.app.assistant.common.RedactingLogger.e("AudioHygieneProcessor", "Failed to create NoiseSuppressor", e)
             }
         } else {
-            Log.w("AudioHygieneProcessor", "System NoiseSuppressor is not available on this device")
+            com.app.assistant.common.RedactingLogger.w("AudioHygieneProcessor", "System NoiseSuppressor is not available on this device")
         }
 
         // Automatic Gain Control
@@ -168,13 +191,13 @@ class AudioHygieneProcessor(
             try {
                 gainControl = AutomaticGainControl.create(audioSessionId)?.apply {
                     enabled = true
-                    Log.d("AudioHygieneProcessor", "System AutomaticGainControl enabled on session $audioSessionId")
+                    com.app.assistant.common.RedactingLogger.d("AudioHygieneProcessor", "System AutomaticGainControl enabled on session $audioSessionId")
                 }
             } catch (e: Exception) {
-                Log.e("AudioHygieneProcessor", "Failed to create AutomaticGainControl", e)
+                com.app.assistant.common.RedactingLogger.e("AudioHygieneProcessor", "Failed to create AutomaticGainControl", e)
             }
         } else {
-            Log.w("AudioHygieneProcessor", "System AutomaticGainControl is not available on this device")
+            com.app.assistant.common.RedactingLogger.w("AudioHygieneProcessor", "System AutomaticGainControl is not available on this device")
         }
     }
 
@@ -185,13 +208,13 @@ class AudioHygieneProcessor(
                     try {
                         stop()
                     } catch (e: Exception) {
-                        Log.e("AudioHygieneProcessor", "Error stopping AudioRecord", e)
+                        com.app.assistant.common.RedactingLogger.e("AudioHygieneProcessor", "Error stopping AudioRecord", e)
                     }
                 }
                 release()
             }
         } catch (e: Exception) {
-            Log.e("AudioHygieneProcessor", "Error releasing AudioRecord", e)
+            com.app.assistant.common.RedactingLogger.e("AudioHygieneProcessor", "Error releasing AudioRecord", e)
         } finally {
             audioRecord = null
         }
@@ -203,6 +226,8 @@ class AudioHygieneProcessor(
         gainControl?.release()
         gainControl = null
 
-        stopRouting()
+        if (useVoiceCommunicationRouting) {
+            stopRouting()
+        }
     }
 }

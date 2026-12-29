@@ -55,7 +55,7 @@ class GetWeatherUseCase(
                 }
             }
         } catch (e: Exception) {
-            System.err.println("Error fetching weather: ${e.message}")
+            com.app.assistant.common.RedactingLogger.e("GetWeatherUseCase", "Error fetching weather: ${e.message}")
             onFailure("Something went wrong, please try again.")
         }
     }

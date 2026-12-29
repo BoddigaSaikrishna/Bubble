@@ -1,7 +1,6 @@
 package com.app.assistant.viewmodel
 
 import android.app.Application
-import android.util.Log
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.platform.SoftwareKeyboardController
@@ -40,6 +39,8 @@ import com.app.assistant.domain.AssistantStatus
 import com.app.assistant.domain.MicPrivacyState
 import com.app.assistant.domain.QuickActionShortcut
 import com.app.assistant.domain.VoiceAuthBadgeState
+import com.app.assistant.voice.WakeWordServiceState
+import com.app.assistant.voice.WakeWordState
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -64,12 +65,70 @@ class MainViewModel(
     internal val setAlarmUseCase: SetAlarmUseCase,
     internal val setReminderUseCase: SetReminderUseCase,
     internal val processChatCommandUseCase: ProcessChatCommandUseCase,
+    internal val contactsRepository: com.app.assistant.repository.ContactsRepository =
+        com.app.assistant.repository.ContactsRepository(application),
+    internal val localMemoryRepository: com.app.assistant.repository.LocalMemoryRepository =
+        com.app.assistant.repository.LocalMemoryRepository(
+            com.app.assistant.db.AppDatabase.getDatabase(application).memoryDao()
+        ),
+    internal val aiOrchestrator: com.app.assistant.ai.AiOrchestrator? = null,
 ) : AndroidViewModel(application) {
     private val _question = MutableStateFlow("")
     val question: StateFlow<String> = _question.asStateFlow()
 
     private val _selectedAttachments = MutableStateFlow<List<Attachment>>(emptyList())
     val selectedAttachments: StateFlow<List<Attachment>> = _selectedAttachments.asStateFlow()
+
+    private val _pendingAttachmentConsent = MutableStateFlow<com.app.assistant.ai.PendingAttachmentConsent?>(null)
+    val pendingAttachmentConsent: StateFlow<com.app.assistant.ai.PendingAttachmentConsent?> =
+        _pendingAttachmentConsent.asStateFlow()
+
+    private var activeStreamJob: kotlinx.coroutines.Job? = null
+    private val lastApprovedAttachmentIds = mutableSetOf<Long>()
+
+    fun cancelActiveGeneration() {
+        activeStreamJob?.cancel()
+        activeStreamJob = null
+    }
+
+    fun resolvePendingAttachmentConsent(approvedIds: Set<Long>) {
+        val pending = _pendingAttachmentConsent.value ?: return
+        _pendingAttachmentConsent.value = null
+        val approved = pending.attachments
+            .filter { it.id in approvedIds }
+            .map { it.copy(approvedForExternalUpload = true) }
+        val denied = pending.attachments.filterNot { it.id in approvedIds }
+        com.app.assistant.common.RedactingLogger.i(
+            "MainViewModel",
+            "Attachment consent resolved: approved=${approved.size} denied=${denied.size}"
+        )
+        if (denied.isNotEmpty()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                denied.forEach { att ->
+                    try {
+                        val f = java.io.File(att.filePath)
+                        if (f.exists()) f.delete()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+        lastApprovedAttachmentIds.clear()
+        lastApprovedAttachmentIds.addAll(approved.map { it.id })
+        _question.value = pending.questionText
+        _selectedAttachments.value = approved
+        processQuestion(
+            speak = pending.isVoiceSpeak,
+            bypassAttachmentConsent = true
+        )
+    }
+
+    fun cancelPendingAttachmentConsent() {
+        val pending = _pendingAttachmentConsent.value ?: return
+        _pendingAttachmentConsent.value = null
+        _question.value = pending.questionText
+        _selectedAttachments.value = pending.attachments
+    }
 
     private fun compressImageIfNeeded(context: android.content.Context, uri: android.net.Uri): ByteArray? {
         val mimeType = context.contentResolver.getType(uri) ?: return null
@@ -94,7 +153,7 @@ class MainViewModel(
                     }
                 }
             } catch (e: Exception) {
-                Log.e("MainViewModel", "Failed to parse EXIF orientation", e)
+                com.app.assistant.common.RedactingLogger.e("MainViewModel", "Failed to parse EXIF orientation", e)
             }
 
             // Decode dimensions only
@@ -168,7 +227,7 @@ class MainViewModel(
             rotatedBitmap.recycle()
             return compressedBytes
         } catch (e: Exception) {
-            Log.e("MainViewModel", "Error compressing image", e)
+            com.app.assistant.common.RedactingLogger.e("MainViewModel", "Error compressing image", e)
             return null
         }
     }
@@ -214,8 +273,7 @@ class MainViewModel(
                     inputStream.close()
                 }
 
-                val iv = com.app.assistant.db.EncryptionUtil.generateIV()
-                val encryptedBytes = com.app.assistant.db.EncryptionUtil.encryptFile(fileBytes, iv)
+                val (encryptedBytes, iv) = com.app.assistant.db.EncryptionUtil.encryptFile(fileBytes)
 
                 val attachmentsDir = java.io.File(context.filesDir, "attachments")
                 if (!attachmentsDir.exists()) {
@@ -233,7 +291,7 @@ class MainViewModel(
                 )
                 _selectedAttachments.value = _selectedAttachments.value + attachment
             } catch (e: Exception) {
-                Log.e("MainViewModel", "Failed to add attachment", e)
+                com.app.assistant.common.RedactingLogger.e("MainViewModel", "Failed to add attachment", e)
             }
         }
     }
@@ -246,7 +304,7 @@ class MainViewModel(
                     file.delete()
                 }
             } catch (e: Exception) {
-                e.printStackTrace()
+                com.app.assistant.common.RedactingLogger.e("MainViewModel", "Unexpected error", e)
             }
             _selectedAttachments.value = _selectedAttachments.value - attachment
         }
@@ -334,23 +392,76 @@ class MainViewModel(
     private val _isMicReady = MutableStateFlow(false)
     val isMicReady: StateFlow<Boolean> = _isMicReady.asStateFlow()
 
+    val conversationStateMachine = com.app.assistant.voice.AssistantConversationStateMachine()
+
+    @Volatile
+    internal var isWakePhraseRestartPending: Boolean = false
+
+    internal val securityRuntime = com.app.assistant.security.SecurityRuntime.getInstance(application)
+
+    internal val _activeAuthChallenge = MutableStateFlow<com.app.assistant.presentation.components.PendingAuthChallenge?>(null)
+    val activeAuthChallenge: StateFlow<com.app.assistant.presentation.components.PendingAuthChallenge?> =
+        _activeAuthChallenge.asStateFlow()
+
+    internal val _activeConfirmationRequest = MutableStateFlow<com.app.assistant.domain.PendingActionRequest?>(null)
+    val activeConfirmationRequest: StateFlow<com.app.assistant.domain.PendingActionRequest?> =
+        _activeConfirmationRequest.asStateFlow()
+
+    internal val _biometricPromptState = MutableStateFlow<com.app.assistant.domain.BiometricPromptState>(
+        com.app.assistant.domain.BiometricPromptState.Idle
+    )
+    val biometricPromptState: StateFlow<com.app.assistant.domain.BiometricPromptState> =
+        _biometricPromptState.asStateFlow()
+
+    internal var pendingAfterAuth: (suspend (String) -> Unit)? = null
+    internal var pendingAfterConfirm: (suspend () -> Unit)? = null
+    internal var pendingActionLoadingId: Long? = null
+    internal var pendingActionSpeak: Boolean = false
+    internal var pendingActionCategory: Category = Category.OTHER
+    internal var securityAudioProcessor: com.app.assistant.speech.AudioHygieneProcessor? = null
+    internal var securityAutoStopJob: kotlinx.coroutines.Job? = null
+    internal var securityLockoutTickerJob: kotlinx.coroutines.Job? = null
+    internal val securityCaptureChunks: MutableList<FloatArray> = java.util.Collections.synchronizedList(mutableListOf())
+    internal var pausedWakeWordForSecurityCapture = false
+    internal var lastSecurityAmpDispatchMs = 0L
+
     private val _isMicMuted = MutableStateFlow(false)
     val isMicMuted: StateFlow<Boolean> = _isMicMuted.asStateFlow()
 
     val isAssistQuickLaunch: Boolean get() = speak
 
+    private val baseAssistantStatus: StateFlow<AssistantStatus> = combine(
+        conversationStateMachine.state,
+        _isHandsFreeModeActive,
+        WakeWordServiceState.state
+    ) { convState, handsFree, wakeWordState ->
+        when (convState) {
+            com.app.assistant.voice.AssistantConversationState.PROCESSING_COMMAND -> AssistantStatus.THINKING
+            com.app.assistant.voice.AssistantConversationState.SPEAKING_RESPONSE -> AssistantStatus.SPEAKING
+            com.app.assistant.voice.AssistantConversationState.WAKE_PHRASE_DETECTED,
+            com.app.assistant.voice.AssistantConversationState.LISTENING_FOR_COMMAND,
+            com.app.assistant.voice.AssistantConversationState.ERROR_RECOVERY -> AssistantStatus.LISTENING
+            com.app.assistant.voice.AssistantConversationState.IDLE -> {
+                if (handsFree || wakeWordState == WakeWordState.LISTENING) {
+                    AssistantStatus.WAKE_WORD_ARMED
+                } else {
+                    AssistantStatus.IDLE
+                }
+            }
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AssistantStatus.IDLE)
+
     val assistantStatus: StateFlow<AssistantStatus> = combine(
-        _isListening,
-        _isVoiceProcessing,
-        _isSpeaking,
-        _isHandsFreeModeActive
-    ) { listening, processing, speaking, handsFree ->
+        baseAssistantStatus,
+        _activeAuthChallenge,
+        _biometricPromptState
+    ) { base, challenge, bioState ->
         when {
-            processing -> AssistantStatus.THINKING
-            speaking -> AssistantStatus.SPEAKING
-            listening -> AssistantStatus.LISTENING
-            handsFree -> AssistantStatus.WAKE_WORD_ARMED
-            else -> AssistantStatus.IDLE
+            challenge?.isLockedOut == true -> AssistantStatus.LOCKED_OUT
+            challenge?.isCapturingVoice == true -> AssistantStatus.LISTENING
+            bioState is com.app.assistant.domain.BiometricPromptState.Prompting -> AssistantStatus.BIOMETRIC_REQUIRED
+            challenge != null -> AssistantStatus.AUTHENTICATING
+            else -> base
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AssistantStatus.IDLE)
 
@@ -358,12 +469,14 @@ class MainViewModel(
         _isMicMuted,
         _isHandsFreeModeActive,
         _isListening,
-        _isMicReady
-    ) { muted, handsFree, listening, micReady ->
+        _isMicReady,
+        WakeWordServiceState.state
+    ) { muted, handsFree, listening, micReady, wakeWordState ->
         when {
-            muted -> MicPrivacyState.MUTED
+            muted || wakeWordState == WakeWordState.MUTED -> MicPrivacyState.MUTED
             handsFree -> MicPrivacyState.ACTIVE_HANDS_FREE
             listening || micReady -> MicPrivacyState.ACTIVE_MANUAL
+            wakeWordState == WakeWordState.LISTENING -> MicPrivacyState.WAKE_WORD_FOREGROUND
             else -> MicPrivacyState.OFF
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MicPrivacyState.OFF)
@@ -392,11 +505,25 @@ class MainViewModel(
     )
 
     fun toggleMicMute() {
-        val newMuteState = !_isMicMuted.value
-        _isMicMuted.value = newMuteState
-        if (newMuteState) {
+        setMicMuted(!_isMicMuted.value)
+    }
+
+    fun setMicMuted(muted: Boolean) {
+        if (_isMicMuted.value == muted) return
+        _isMicMuted.value = muted
+        if (muted) {
             _isListening.value = false
             _isMicReady.value = false
+        }
+    }
+
+    fun onVoiceError(message: String) {
+        _isListening.value = false
+        _isVoiceProcessing.value = false
+        _isMicReady.value = false
+        _audioAmplitude.value = 0f
+        if (message.isNotBlank()) {
+            triggerToast(message)
         }
     }
 
@@ -463,6 +590,9 @@ class MainViewModel(
             field = value
         }
 
+    // Track last structured intent for local follow-up pronoun context (cleared on new chat)
+    internal var lastStructuredIntent: com.app.assistant.domain.StructuredIntent? = null
+
     // Classifier listener
     private val listener = object : TextClassifierHelper.TextResultsListener {
         override fun onResult(
@@ -477,7 +607,7 @@ class MainViewModel(
         }
 
         override fun onError(error: String) {
-            Log.e("Classifier error", "Unable to classify: $error")
+            com.app.assistant.common.RedactingLogger.e("Classifier error", "Unable to classify: $error")
         }
 
         override fun onError(
@@ -486,7 +616,7 @@ class MainViewModel(
             loadingItemId: Long,
             speak: Boolean
         ) {
-            Log.e("Classifier error", "Unable to classify: $error")
+            com.app.assistant.common.RedactingLogger.e("Classifier error", "Unable to classify: $error")
             viewModelScope.launch(Dispatchers.Main) {
                 val index = chatList.indexOfFirst { it.id == loadingItemId }
                 if (index != -1) {
@@ -549,6 +679,11 @@ class MainViewModel(
 
     fun setSpeaking(speaking: Boolean) {
         _isSpeaking.value = speaking
+        if (speaking) {
+            conversationStateMachine.onTtsStarted()
+        } else {
+            conversationStateMachine.onTtsFinished(_isHandsFreeModeActive.value)
+        }
     }
 
     fun setListening(listening: Boolean) {
@@ -574,9 +709,65 @@ class MainViewModel(
         focusManager: FocusManager? = null,
         keyboardController: SoftwareKeyboardController? = null,
         speak: Boolean = false,
+        bypassAttachmentConsent: Boolean = false,
     ) {
         val originalQuestion = question.value
         val currentAttachments = _selectedAttachments.value
+        val route = com.app.assistant.voice.AssistantCommandRouter.route(
+            rawInput = originalQuestion,
+            hasActiveLockState = lockState != LockState.None,
+            hasAttachments = currentAttachments.isNotEmpty(),
+            previousIntent = lastStructuredIntent
+        )
+        com.app.assistant.common.RedactingLogger.i(
+            "MainViewModel",
+            "processQuestion route=${route::class.simpleName} len=${originalQuestion.length} lockActive=${lockState != LockState.None}"
+        )
+
+        when (route) {
+            is com.app.assistant.voice.CommandRouteDecision.ActivateWakeWord -> {
+                focusManager?.clearFocus()
+                keyboardController?.hide()
+                onWakePhraseDetected(
+                    sessionId = conversationStateMachine.currentSessionId(),
+                    matchMethod = route.matchMethod
+                )
+                return
+            }
+            is com.app.assistant.voice.CommandRouteDecision.IgnoreEmpty -> {
+                _question.value = ""
+                return
+            }
+            is com.app.assistant.voice.CommandRouteDecision.RunLocalIntent,
+            is com.app.assistant.voice.CommandRouteDecision.NeedsAiOrClassifier -> Unit
+        }
+
+        val routedQuestionText = when (route) {
+            is com.app.assistant.voice.CommandRouteDecision.RunLocalIntent -> route.cleanText
+            is com.app.assistant.voice.CommandRouteDecision.NeedsAiOrClassifier -> route.cleanText
+            else -> originalQuestion
+        }
+
+        // Default-deny gate: never decrypt text/JSON or upload images/PDFs to an external AI
+        // provider until the owner explicitly approves each attachment for this request.
+        val (targetName, isLocalTarget) = processChatCommandUseCase.getPrimaryTargetInfo()
+        val unapprovedExternal = currentAttachments.filterNot { it.approvedForExternalUpload }
+        if (!bypassAttachmentConsent &&
+            com.app.assistant.ai.ExternalAttachmentConsentPolicy.requiresConsent(unapprovedExternal, isLocalTarget)
+        ) {
+            focusManager?.clearFocus()
+            keyboardController?.hide()
+            _pendingAttachmentConsent.value = com.app.assistant.ai.PendingAttachmentConsent(
+                questionText = routedQuestionText,
+                attachments = currentAttachments,
+                targetProviderName = targetName,
+                isVoiceSpeak = speak
+            )
+            _question.value = ""
+            _selectedAttachments.value = emptyList()
+            return
+        }
+
         _selectedAttachments.value = emptyList()
 
         focusManager?.clearFocus()
@@ -585,11 +776,12 @@ class MainViewModel(
 
         viewModelScope.launch {
             val itemId: Long
-            val processedQuestion = processChatCommandUseCase.cleanAndPunctuate(originalQuestion)
+            val processedQuestion = processChatCommandUseCase.cleanAndPunctuate(routedQuestionText)
             val finalQuestionText = withContext(Dispatchers.IO) {
                 val finalQuestionBuilder = java.lang.StringBuilder(processedQuestion)
                 currentAttachments.forEach { att ->
-                    if (att.mimeType.startsWith("text/") || att.mimeType == "application/json") {
+                    val allowInline = isLocalTarget || att.approvedForExternalUpload
+                    if (allowInline && (att.mimeType.startsWith("text/") || att.mimeType == "application/json")) {
                         try {
                             val file = java.io.File(att.filePath)
                             if (file.exists()) {
@@ -599,14 +791,16 @@ class MainViewModel(
                                 finalQuestionBuilder.append("\n\n[Attached File: ${att.fileName}]\n---\n$textContent\n---\n")
                             }
                         } catch (e: java.lang.Exception) {
-                            Log.e("MainViewModel", "Failed to extract text file content", e)
+                            com.app.assistant.common.RedactingLogger.e("MainViewModel", "Failed to extract text attachment", e)
                         }
                     }
                 }
                 finalQuestionBuilder.toString()
             }
 
-            val newItem = Conversation(text = finalQuestionText, isMe = true, attachments = currentAttachments)
+            // Keep persisted/history attachments defaulted to false so future turns never re-upload without fresh consent.
+            val historySafeAttachments = currentAttachments.map { it.copy(approvedForExternalUpload = false) }
+            val newItem = Conversation(text = finalQuestionText, isMe = true, attachments = historySafeAttachments)
 
             chatList.add(newItem)
             if (_isCustomUIHalfPage.value) {
@@ -626,8 +820,55 @@ class MainViewModel(
                 when (val state = lockState) {
                     is LockState.LockAlarm -> handleAlarmLockState(itemId, loadingItemId, speak, state)
                     is LockState.LockReminder -> handleReminderLockState(itemId, loadingItemId, speak, state)
-                    is LockState.LockNavigation -> TODO()
-                    is LockState.None -> classifierHelper.classify(processedQuestion, itemId, loadingItemId, speak)
+                    is LockState.LockNavigation -> {
+                        lockState = LockState.None
+                        navigate(itemId, loadingItemId, speak, Category.NAVIGATION)
+                    }
+                    is LockState.None -> {
+                        val localIntent = com.app.assistant.ai.LocalIntentRulesEngine.classify(
+                            rawInput = processedQuestion,
+                            previousIntent = lastStructuredIntent
+                        )
+                        if (localIntent.actionType != com.app.assistant.domain.SupportedActionType.GENERAL_CHAT &&
+                            localIntent.confidence >= 0.85f
+                        ) {
+                            lastStructuredIntent = localIntent
+                            dispatchStructuredIntent(localIntent, itemId, loadingItemId, speak)
+                        } else {
+                            val orchestrator = aiOrchestrator
+                            if (orchestrator != null && orchestrator.isProviderConfigured() && hasActiveNetwork()) {
+                                val recentTurns = chatList
+                                    .filter { it.id != itemId && it.id != loadingItemId && !it.isLoading && it.text.isNotBlank() }
+                                    .takeLast(4)
+                                    .map { item ->
+                                        val role = if (item.isMe) "user" else "assistant"
+                                        val clean = com.app.assistant.ai.PromptInjectionGuard.sanitizeUntrustedText(item.text, maxLen = 220)
+                                        role to clean
+                                    }
+                                val planned = kotlinx.coroutines.withTimeoutOrNull(8_000L) {
+                                    withContext(Dispatchers.IO) {
+                                        orchestrator.planIntent(
+                                            userInput = com.app.assistant.ai.PromptInjectionGuard.sanitizeUntrustedText(processedQuestion, maxLen = 500),
+                                            recentTurns = recentTurns,
+                                            previousIntent = lastStructuredIntent,
+                                            isOnline = true
+                                        )
+                                    }
+                                }
+                                if (planned is com.app.assistant.common.AppResult.Success &&
+                                    planned.data.actionType != com.app.assistant.domain.SupportedActionType.GENERAL_CHAT
+                                ) {
+                                    lastStructuredIntent = planned.data
+                                    // Always flows through allowlist-validated dispatcher + independent Phase 5/9B auth gate.
+                                    dispatchStructuredIntent(planned.data, itemId, loadingItemId, speak)
+                                } else {
+                                    classifierHelper.classify(processedQuestion, itemId, loadingItemId, speak)
+                                }
+                            } else {
+                                classifierHelper.classify(processedQuestion, itemId, loadingItemId, speak)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -652,7 +893,7 @@ class MainViewModel(
                 val updatedItem = chatList[index].copy(category = finalCategory.name)
                 chatList.set(index, updatedItem)
             }
-            Log.d("Classifier Inference Result", finalCategory.name)
+            com.app.assistant.common.RedactingLogger.d("Classifier Inference Result", finalCategory.name)
         }
     }
 
@@ -702,7 +943,12 @@ class MainViewModel(
         speak: Boolean,
         category: Category,
     ) {
-        viewModelScope.launch {
+        activeStreamJob?.cancel()
+        val approvedIdsSnapshot = lastApprovedAttachmentIds.toSet()
+        lastApprovedAttachmentIds.clear()
+        val isLocalOnly = processChatCommandUseCase.isPrimaryTargetLocalOnly()
+
+        activeStreamJob = viewModelScope.launch {
             var fullResponse = ""
             var hasStarted = false
             
@@ -721,7 +967,9 @@ class MainViewModel(
                     chatHistory = chatList.toList(),
                     isHandsFreeActive = _isHandsFreeModeActive.value,
                     isVisionActive = _isVisionModeActive.value,
-                    isScreenActive = _isScreenModeActive.value
+                    isScreenActive = _isScreenModeActive.value,
+                    approvedAttachmentIds = approvedIdsSnapshot,
+                    isTargetLocalOnly = isLocalOnly
                 )
                     .collect { chunk ->
                         if (!hasStarted) {
@@ -779,8 +1027,16 @@ class MainViewModel(
                             }
                         }
                     }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                val idx = chatList.indexOfFirst { it.id == loadingItemId }
+                if (idx != -1) {
+                    val stoppedText = fullResponse.ifBlank { "Generation cancelled." }
+                    chatList.set(idx, chatList[idx].copy(text = stoppedText, isLoading = false, isStreaming = false))
+                }
+                conversationStateMachine.onProcessingComplete(willSpeak = false)
+                throw ce
             } catch (e: Exception) {
-                Log.e("MainViewModel", "Streaming error", e)
+                com.app.assistant.common.RedactingLogger.e("MainViewModel", "Streaming error", e)
                 fullResponse = "Error occurred while streaming response."
             }
 
@@ -809,8 +1065,14 @@ class MainViewModel(
                     if (cleanText.isNotEmpty()) {
                         val queueMode = if (isFirstSentence) 0 else 1
                         speakResponse(cleanText, queueMode)
+                    } else {
+                        conversationStateMachine.onProcessingComplete(willSpeak = false)
                     }
+                } else {
+                    conversationStateMachine.onProcessingComplete(willSpeak = false)
                 }
+            } else {
+                conversationStateMachine.onProcessingComplete(willSpeak = false)
             }
         }
     }
@@ -872,7 +1134,11 @@ class MainViewModel(
                 val answerToSpeak = com.app.assistant.util.MarkdownUtils.markdownToPlainText(conversationTemp.getActualAnswer())
                 if (answerToSpeak.isNotBlank()) {
                     speakResponse(answerToSpeak)
+                } else {
+                    conversationStateMachine.onProcessingComplete(willSpeak = false)
                 }
+            } else {
+                conversationStateMachine.onProcessingComplete(willSpeak = false)
             }
         }
     }
@@ -905,6 +1171,7 @@ class MainViewModel(
 
     // Function to clear the conversation list
     fun clearBoxes() {
+        lastStructuredIntent = null
         viewModelScope.launch {
             chatList.clearAll().join()
             loadGroup()
@@ -913,6 +1180,7 @@ class MainViewModel(
 
     // Function to start new chat
     fun newChat() {
+        lastStructuredIntent = null
         viewModelScope.launch {
             chatList.clear()
             repository.currentGroupId = -1L
@@ -956,14 +1224,138 @@ class MainViewModel(
         _question.value = shortcut.sampleCommand
     }
 
-    fun onSpeechRecognized(recognizedText: String) {
-        _question.value = recognizedText
-        if (recognizedText.isNotBlank()) {
-            processQuestion(speak = true)
+    fun onWakePhraseDetected(
+        sessionId: Long = conversationStateMachine.currentSessionId(),
+        matchMethod: String = "wake"
+    ) {
+        val accepted = conversationStateMachine.onWakePhraseDetected(sessionId)
+        if (!accepted && sessionId != 0L) {
+            com.app.assistant.common.RedactingLogger.i(
+                "MainViewModel",
+                "Ignored duplicate/stale wake phrase callback (session=$sessionId)."
+            )
+            return
+        }
+        _question.value = ""
+        _isListening.value = false
+        _isVoiceProcessing.value = false
+        _audioAmplitude.value = 0f
+        isWakePhraseRestartPending = true
+        com.app.assistant.common.RedactingLogger.i(
+            "MainViewModel",
+            "onWakePhraseDetected method=$matchMethod session=$sessionId -> RestartCommandListening (LLM skipped)."
+        )
+        triggerToast("Listening for your command...")
+        viewModelScope.launch {
+            _uiEvent.send(UIEvent.RestartCommandListening(fromWakePhrase = true, delayMs = 250L))
         }
     }
 
-    fun onSpeechRecognizedWithVision(recognizedText: String, speechStartTimestamp: Long) {
+    fun handleEmptySpeechResult(sessionId: Long): com.app.assistant.voice.RecoveryAction {
+        val action = conversationStateMachine.onEmptyResult(sessionId)
+        _isListening.value = false
+        _isVoiceProcessing.value = false
+        _audioAmplitude.value = 0f
+        if (action is com.app.assistant.voice.RecoveryAction.RetryCommandListening) {
+            isWakePhraseRestartPending = true
+            com.app.assistant.common.RedactingLogger.i(
+                "MainViewModel",
+                "Empty result after wake phrase -> bounded retry #${action.attempt}."
+            )
+            triggerToast("Listening for your command...")
+        }
+        return action
+    }
+
+    fun handleSpeechError(
+        sessionId: Long,
+        errorCode: Int,
+        isHandsFree: Boolean
+    ): com.app.assistant.voice.RecoveryAction {
+        _isListening.value = false
+        _isVoiceProcessing.value = false
+        _isMicReady.value = false
+        _audioAmplitude.value = 0f
+        val retriable = isHandsFree || com.app.assistant.voice.VoiceErrorMapper.isRetriableInHandsFree(errorCode)
+        val action = conversationStateMachine.onRecognitionError(sessionId, retriable)
+        if (action is com.app.assistant.voice.RecoveryAction.RetryCommandListening) {
+            isWakePhraseRestartPending = true
+            com.app.assistant.common.RedactingLogger.i(
+                "MainViewModel",
+                "Error code=$errorCode after wake phrase -> bounded retry #${action.attempt}."
+            )
+        }
+        return action
+    }
+
+    fun onSpeechRecognized(
+        recognizedText: String,
+        sessionId: Long = conversationStateMachine.currentSessionId()
+    ) {
+        val route = com.app.assistant.voice.AssistantCommandRouter.route(
+            rawInput = recognizedText,
+            hasActiveLockState = lockState != LockState.None,
+            hasAttachments = _selectedAttachments.value.isNotEmpty(),
+            previousIntent = lastStructuredIntent
+        )
+        com.app.assistant.common.RedactingLogger.i(
+            "MainViewModel",
+            "onSpeechRecognized session=$sessionId route=${route::class.simpleName} len=${recognizedText.length}"
+        )
+        when (route) {
+            is com.app.assistant.voice.CommandRouteDecision.ActivateWakeWord -> {
+                onWakePhraseDetected(sessionId = sessionId, matchMethod = route.matchMethod)
+            }
+            is com.app.assistant.voice.CommandRouteDecision.IgnoreEmpty -> {
+                handleEmptySpeechResult(sessionId)
+            }
+            is com.app.assistant.voice.CommandRouteDecision.RunLocalIntent -> {
+                if (!conversationStateMachine.onCommandAccepted(sessionId)) return
+                _question.value = route.cleanText
+                processQuestion(speak = true)
+            }
+            is com.app.assistant.voice.CommandRouteDecision.NeedsAiOrClassifier -> {
+                if (!conversationStateMachine.onCommandAccepted(sessionId)) return
+                _question.value = route.cleanText
+                processQuestion(speak = true)
+            }
+        }
+    }
+
+    fun onSpeechRecognizedWithVision(
+        recognizedText: String,
+        speechStartTimestamp: Long,
+        sessionId: Long = conversationStateMachine.currentSessionId()
+    ) {
+        val route = com.app.assistant.voice.AssistantCommandRouter.route(
+            rawInput = recognizedText,
+            hasActiveLockState = lockState != LockState.None,
+            hasAttachments = _selectedAttachments.value.isNotEmpty(),
+            previousIntent = lastStructuredIntent
+        )
+        com.app.assistant.common.RedactingLogger.i(
+            "MainViewModel",
+            "onSpeechRecognizedWithVision session=$sessionId route=${route::class.simpleName} len=${recognizedText.length}"
+        )
+        when (route) {
+            is com.app.assistant.voice.CommandRouteDecision.ActivateWakeWord -> {
+                onWakePhraseDetected(sessionId = sessionId, matchMethod = route.matchMethod)
+                return
+            }
+            is com.app.assistant.voice.CommandRouteDecision.IgnoreEmpty -> {
+                handleEmptySpeechResult(sessionId)
+                return
+            }
+            is com.app.assistant.voice.CommandRouteDecision.RunLocalIntent,
+            is com.app.assistant.voice.CommandRouteDecision.NeedsAiOrClassifier -> {
+                if (!conversationStateMachine.onCommandAccepted(sessionId)) return
+            }
+        }
+        val cleanText = when (route) {
+            is com.app.assistant.voice.CommandRouteDecision.RunLocalIntent -> route.cleanText
+            is com.app.assistant.voice.CommandRouteDecision.NeedsAiOrClassifier -> route.cleanText
+            else -> recognizedText
+        }
         viewModelScope.launch(Dispatchers.IO) {
             val optimalFrame = com.app.assistant.camera.VisualBufferManager.getOptimalFrame(speechStartTimestamp)
             if (optimalFrame != null) {
@@ -972,12 +1364,12 @@ class MainViewModel(
                     if (attachment != null) {
                         _selectedAttachments.value = listOf(attachment)
                     }
-                    _question.value = recognizedText
+                    _question.value = cleanText
                     processQuestion(speak = true)
                 }
             } else {
                 withContext(Dispatchers.Main) {
-                    _question.value = recognizedText
+                    _question.value = cleanText
                     processQuestion(speak = true)
                 }
             }
@@ -989,8 +1381,7 @@ class MainViewModel(
             val context = getApplication<Application>().applicationContext
             val fileName = "vision_frame_${System.currentTimeMillis()}.jpg"
             val mimeType = "image/jpeg"
-            val iv = com.app.assistant.db.EncryptionUtil.generateIV()
-            val encryptedBytes = com.app.assistant.db.EncryptionUtil.encryptFile(jpegBytes, iv)
+            val (encryptedBytes, iv) = com.app.assistant.db.EncryptionUtil.encryptFile(jpegBytes)
 
             val attachmentsDir = java.io.File(context.filesDir, "attachments")
             if (!attachmentsDir.exists()) {
@@ -1007,7 +1398,7 @@ class MainViewModel(
                 iv = iv
             )
         } catch (e: Exception) {
-            Log.e("MainViewModel", "Failed to save vision frame as attachment", e)
+            com.app.assistant.common.RedactingLogger.e("MainViewModel", "Failed to save vision frame as attachment", e)
             null
         }
     }
@@ -1016,7 +1407,7 @@ class MainViewModel(
         _question.value = recognizedText
     }
 
-    private fun triggerToast(message: String) {
+    internal fun triggerToast(message: String) {
         viewModelScope.launch {
             _showToastEvent.emit(message)
         }
@@ -1028,7 +1419,21 @@ class MainViewModel(
         }
     }
 
+    private fun hasActiveNetwork(): Boolean {
+        return try {
+            val cm = getApplication<Application>().getSystemService(android.content.Context.CONNECTIVITY_SERVICE)
+                as? android.net.ConnectivityManager ?: return false
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     override fun onCleared() {
+        stopSecurityVoiceCapture()
+        clearPendingSecurityState()
         super.onCleared()
         shutdownResources()
     }

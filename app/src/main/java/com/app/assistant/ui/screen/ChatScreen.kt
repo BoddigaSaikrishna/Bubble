@@ -163,7 +163,7 @@ fun SetupUI(
                 tempCameraUri = uri
                 cameraLauncher.launch(uri)
             } catch (e: Exception) {
-                android.util.Log.e("ChatScreen", "Failed to launch camera", e)
+                com.app.assistant.common.RedactingLogger.e("ChatScreen", "Failed to launch camera", e)
                 Toast.makeText(context, "Failed to launch camera", Toast.LENGTH_SHORT).show()
             }
         }

@@ -1,6 +1,5 @@
 package com.app.assistant.ui.screen
 
-import android.util.Log
 import android.util.Size
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
@@ -131,7 +130,7 @@ fun CameraPreviewContainer(
                             )
                             activeCamera = camera
                         } catch (e: Exception) {
-                            Log.e("CameraPreview", "Use case binding failed", e)
+                            com.app.assistant.common.RedactingLogger.e("CameraPreview", "Use case binding failed", e)
                         }
                     }, ContextCompat.getMainExecutor(context))
                 }
@@ -142,7 +141,7 @@ fun CameraPreviewContainer(
                             cameraProvider.unbindAll()
                         }
                     } catch (e: Exception) {
-                        Log.e("CameraPreview", "Error unbinding on ON_PAUSE", e)
+                        com.app.assistant.common.RedactingLogger.e("CameraPreview", "Error unbinding on ON_PAUSE", e)
                     }
                     cameraExecutor?.shutdown()
                     cameraExecutor = null
@@ -163,7 +162,7 @@ fun CameraPreviewContainer(
                     cameraProvider.unbindAll()
                 }
             } catch (e: Exception) {
-                Log.e("CameraPreview", "Error unbinding on dispose", e)
+                com.app.assistant.common.RedactingLogger.e("CameraPreview", "Error unbinding on dispose", e)
             }
             cameraExecutor?.shutdown()
             activeCamera = null

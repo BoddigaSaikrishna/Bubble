@@ -40,15 +40,13 @@ class ContactsRepository(
             }
         }
 
-        val contactName = cleanAndExtractName(prompt)
+        val contactName = cleanContactQuery(prompt)
         return findBestMatch(contactName, contactList)
     }
 
-    private fun cleanAndExtractName(command: String): String {
-        val stopWords = setOf("can", "you", "make", "call", "dial", "number", "to", "please", "the", "a", "on")
-        val words = command.lowercase().trim().split(" ")
-        return words.filter { !stopWords.contains(it) }.joinToString(" ")
-    }
+    suspend fun findContactByName(nameQuery: String): Contact? = searchContact(nameQuery)
+
+    internal fun cleanAndExtractName(command: String): String = cleanContactQuery(command)
 
     private fun findBestMatch(
         inputString: String,
@@ -109,5 +107,24 @@ class ContactsRepository(
     ): Double {
         val matcher = a.commonPrefixWith(b).length.toDouble() / max(a.length, b.length).toDouble()
         return matcher
+    }
+
+    companion object {
+        private val stopWords = setOf(
+            "hey", "hi", "ok", "okay", "hello", "bubbly",
+            "can", "you", "make", "call", "phone", "ring", "dial",
+            "send", "sms", "message", "text", "number", "to",
+            "please", "the", "a", "an", "on"
+        )
+
+        fun cleanContactQuery(command: String): String {
+            val sanitized = command.lowercase()
+                .replace(Regex("[^a-z0-9\\s+]"), " ")
+                .trim()
+            if (sanitized.isEmpty()) return ""
+            return sanitized.split(Regex("\\s+"))
+                .filter { it.isNotBlank() && it !in stopWords }
+                .joinToString(" ")
+        }
     }
 }

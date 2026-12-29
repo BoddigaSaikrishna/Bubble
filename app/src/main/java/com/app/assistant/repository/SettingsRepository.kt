@@ -7,16 +7,18 @@ import androidx.security.crypto.MasterKeys
 import com.app.assistant.llm.LlmProvider
 
 class SettingsRepository(
-    val context: Context,
+    context: Context,
 ) {
+    val context: Context = context.applicationContext
+
     private val sharedPreferences: SharedPreferences =
-        context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
+        this.context.getSharedPreferences("app_prefs", Context.MODE_PRIVATE)
 
     private val securedPreferences: SharedPreferences =
         EncryptedSharedPreferences.create(
             "secure_prefs",
             MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SPEC),
-            context.applicationContext,
+            this.context,
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
             EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
         )
@@ -115,6 +117,34 @@ class SettingsRepository(
 
     fun setLlmCustomUrl(url: String) {
         sharedPreferences.edit().putString("llm_custom_url", url).apply()
+    }
+
+    /**
+     * Explicitly configured Ollama endpoint URL. Defaults to empty string so a fresh install
+     * never reports Ollama as configured until the owner enters a real server URL.
+     */
+    fun getOllamaUrl(): String = sharedPreferences.getString("ollama_server_url", "") ?: ""
+
+    fun setOllamaUrl(url: String) {
+        sharedPreferences.edit().putString("ollama_server_url", url.trim()).apply()
+    }
+
+    fun isAutoProviderFailoverEnabled(): Boolean =
+        sharedPreferences.getBoolean("llm_auto_failover_enabled", true)
+
+    fun setAutoProviderFailoverEnabled(enabled: Boolean) {
+        sharedPreferences.edit().putBoolean("llm_auto_failover_enabled", enabled).apply()
+    }
+
+    /**
+     * Defaults to false so prompts targeting a local Ollama/LAN model never silently spill over
+     * to a remote cloud provider during a local server outage.
+     */
+    fun isAllowLocalToCloudFailoverEnabled(): Boolean =
+        sharedPreferences.getBoolean("llm_allow_local_to_cloud_failover", false)
+
+    fun setAllowLocalToCloudFailoverEnabled(enabled: Boolean) {
+        sharedPreferences.edit().putBoolean("llm_allow_local_to_cloud_failover", enabled).apply()
     }
 
     fun getLlmCustomHeaders(): String = sharedPreferences.getString("llm_custom_headers", "{\"Authorization\": \"Bearer {{API_KEY}}\", \"Content-Type\": \"application/json\"}") ?: "{\"Authorization\": \"Bearer {{API_KEY}}\", \"Content-Type\": \"application/json\"}"
@@ -242,15 +272,28 @@ class SettingsRepository(
         sharedPreferences.edit().putBoolean("wake_word_enabled", enabled).apply()
     }
 
+    /**
+     * Opt-in single-word "BUBBLY" wake spotting. Disabled by default to reduce false activations
+     * during casual conversation ("this drink is bubbly").
+     */
+    fun isBareWakeKeywordEnabled(): Boolean = sharedPreferences.getBoolean("wake_word_bare_keyword", false)
+
+    fun setBareWakeKeywordEnabled(enabled: Boolean) {
+        sharedPreferences.edit().putBoolean("wake_word_bare_keyword", enabled).apply()
+    }
+
     fun getSecurityPolicy(): com.app.assistant.domain.SecurityPolicyConfig {
         return com.app.assistant.domain.SecurityPolicyConfig(
             voiceAuthEnabled = securedPreferences.getBoolean("sec_voice_auth_enabled", true),
             similarityThreshold = securedPreferences.getFloat("sec_similarity_threshold", 0.65f),
             antiSpoofEnabled = securedPreferences.getBoolean("sec_anti_spoof_enabled", true),
             antiSpoofSensitivity = securedPreferences.getFloat("sec_anti_spoof_sensitivity", 0.55f),
+            requireNeuralPad = securedPreferences.getBoolean("sec_require_neural_pad", false),
             maxFailedAttempts = securedPreferences.getInt("sec_max_failed_attempts", 3),
             lockoutCooldownSeconds = securedPreferences.getInt("sec_lockout_cooldown_seconds", 60),
             biometricFallbackEnabled = securedPreferences.getBoolean("sec_biometric_fallback", true),
+            allowDeviceCredentialFallback = securedPreferences.getBoolean("sec_allow_device_credential", true),
+            requireStrongBiometricOnly = securedPreferences.getBoolean("sec_require_strong_biometric", false),
             requireConfirmationForCalls = securedPreferences.getBoolean("sec_confirm_calls", true),
             requireConfirmationForSms = securedPreferences.getBoolean("sec_confirm_sms", true),
             requireConfirmationForAppLaunch = securedPreferences.getBoolean("sec_confirm_app_launch", false),
@@ -264,14 +307,24 @@ class SettingsRepository(
             .putFloat("sec_similarity_threshold", policy.similarityThreshold.coerceIn(0.45f, 0.90f))
             .putBoolean("sec_anti_spoof_enabled", policy.antiSpoofEnabled)
             .putFloat("sec_anti_spoof_sensitivity", policy.antiSpoofSensitivity.coerceIn(0.20f, 0.90f))
+            .putBoolean("sec_require_neural_pad", policy.requireNeuralPad)
             .putInt("sec_max_failed_attempts", policy.maxFailedAttempts.coerceIn(2, 10))
             .putInt("sec_lockout_cooldown_seconds", policy.lockoutCooldownSeconds.coerceIn(15, 300))
             .putBoolean("sec_biometric_fallback", policy.biometricFallbackEnabled)
+            .putBoolean("sec_allow_device_credential", policy.allowDeviceCredentialFallback)
+            .putBoolean("sec_require_strong_biometric", policy.requireStrongBiometricOnly)
             .putBoolean("sec_confirm_calls", policy.requireConfirmationForCalls)
             .putBoolean("sec_confirm_sms", policy.requireConfirmationForSms)
             .putBoolean("sec_confirm_app_launch", policy.requireConfirmationForAppLaunch)
             .putBoolean("sec_auth_nav_alarm", policy.requireAuthForNavigationAndAlarms)
             .apply()
+    }
+
+    fun isSharePreferencesWithAiEnabled(): Boolean =
+        sharedPreferences.getBoolean("share_preferences_with_ai", false)
+
+    fun setSharePreferencesWithAiEnabled(enabled: Boolean) {
+        sharedPreferences.edit().putBoolean("share_preferences_with_ai", enabled).apply()
     }
 
     fun getLockoutUntilTimestamp(): Long = securedPreferences.getLong("sec_lockout_until_ms", 0L)
@@ -298,6 +351,28 @@ class SettingsRepository(
             .putBoolean("owner_voice_enrolled", enrolled)
             .putLong("owner_voice_enrolled_at", if (enrolled) timestampMs else 0L)
             .apply()
+    }
+
+    /**
+     * Clears both in-memory cache and persisted entries inside EncryptedSharedPreferences.
+     */
+    fun clearAllSecurePreferences(): Boolean =
+        securedPreferences.edit().clear().commit()
+
+    companion object {
+        @Volatile
+        private var INSTANCE: SettingsRepository? = null
+
+        /**
+         * Returns the process-wide [SettingsRepository] instance backed by `applicationContext`
+         * so `EncryptedSharedPreferences` is initialized once and all components share a single
+         * consistent settings view.
+         */
+        fun getInstance(context: Context): SettingsRepository {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: SettingsRepository(context.applicationContext).also { INSTANCE = it }
+            }
+        }
     }
 }
 
