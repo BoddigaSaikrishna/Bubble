@@ -125,4 +125,87 @@ class DeviceIntegrationsTest {
         assertEquals("rajesh kumar", ContactsRepository.cleanContactQuery("Can you ring Rajesh Kumar?"))
         assertEquals("9876543210", ContactsRepository.cleanContactQuery("Dial 9876543210"))
     }
+
+    // ----- DeviceIntegrationHelper & Phase 11.5 Rules -----
+
+    @Test
+    fun encodeTelUri_preservesPlusAndEncodesUssdSymbols() {
+        assertEquals("tel:+919876543210", DeviceIntegrationHelper.encodeTelUri("+91 98765-43210"))
+        assertEquals("tel:%2A123%23", DeviceIntegrationHelper.encodeTelUri("*123#"))
+        assertEquals("tel:5551234", DeviceIntegrationHelper.encodeTelUri("(555) 1234"))
+    }
+
+    @Test
+    fun resolveSettingsAction_enforcesStrictAllowlist() {
+        assertEquals(android.provider.Settings.ACTION_WIFI_SETTINGS, DeviceIntegrationHelper.resolveSettingsAction("wifi")?.first)
+        assertEquals(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS, DeviceIntegrationHelper.resolveSettingsAction("Bluetooth settings")?.first)
+        assertEquals(android.provider.Settings.ACTION_SOUND_SETTINGS, DeviceIntegrationHelper.resolveSettingsAction("sound")?.first)
+        assertEquals(android.provider.Settings.ACTION_DISPLAY_SETTINGS, DeviceIntegrationHelper.resolveSettingsAction("display")?.first)
+        assertEquals(android.provider.Settings.ACTION_BATTERY_SAVER_SETTINGS, DeviceIntegrationHelper.resolveSettingsAction("battery")?.first)
+        assertEquals(android.provider.Settings.ACTION_SECURITY_SETTINGS, DeviceIntegrationHelper.resolveSettingsAction("security")?.first)
+
+        assertNull(DeviceIntegrationHelper.resolveSettingsAction("shell"))
+        assertNull(DeviceIntegrationHelper.resolveSettingsAction("bypass_security"))
+        assertNull(DeviceIntegrationHelper.resolveSettingsAction(""))
+    }
+
+    @Test
+    fun resolveMediaControlKey_mapsSupportedTransportCommandsOnly() {
+        assertEquals(android.view.KeyEvent.KEYCODE_MEDIA_PAUSE, DeviceIntegrationHelper.resolveMediaControlKey("pause")?.first)
+        assertEquals(android.view.KeyEvent.KEYCODE_MEDIA_PLAY, DeviceIntegrationHelper.resolveMediaControlKey("resume")?.first)
+        assertEquals(android.view.KeyEvent.KEYCODE_MEDIA_NEXT, DeviceIntegrationHelper.resolveMediaControlKey("skip")?.first)
+        assertEquals(android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS, DeviceIntegrationHelper.resolveMediaControlKey("previous")?.first)
+        assertEquals(android.view.KeyEvent.KEYCODE_MEDIA_STOP, DeviceIntegrationHelper.resolveMediaControlKey("stop")?.first)
+        assertNull(DeviceIntegrationHelper.resolveMediaControlKey("delete"))
+        assertNull(DeviceIntegrationHelper.resolveMediaControlKey(""))
+    }
+
+    @Test
+    fun phase11Integrations_parseLocallyValidateAllowlistAndPreserveGeneralQuestions() {
+        val settingIntent = com.app.assistant.ai.LocalIntentRulesEngine.classify("Open Wi-Fi settings")
+        assertEquals(com.app.assistant.domain.SupportedActionType.OPEN_SETTING, settingIntent.actionType)
+        assertEquals("Wi-Fi", settingIntent.slots["setting"])
+
+        val mediaIntent = com.app.assistant.ai.LocalIntentRulesEngine.classify("Pause the music")
+        assertEquals(com.app.assistant.domain.SupportedActionType.MEDIA_CONTROL, mediaIntent.actionType)
+        assertEquals("pause", mediaIntent.slots["control"])
+
+        val calIntent = com.app.assistant.ai.LocalIntentRulesEngine.classify("Schedule meeting with Raj at 3 PM")
+        assertEquals(com.app.assistant.domain.SupportedActionType.ADD_CALENDAR_EVENT, calIntent.actionType)
+        assertTrue(calIntent.slots["title"]?.contains("Raj", ignoreCase = true) == true)
+
+        // General questions must remain GENERAL_CHAT
+        assertEquals(
+            com.app.assistant.domain.SupportedActionType.GENERAL_CHAT,
+            com.app.assistant.ai.LocalIntentRulesEngine.classify("What is Bluetooth?").actionType
+        )
+
+        // StructuredIntentValidator accepts new allowlisted actions & rejects forbidden keys
+        val validCal = com.app.assistant.ai.StructuredIntentValidator.parseAndValidate(
+            """{"action":"ADD_CALENDAR_EVENT","slots":{"title":"Team Sync","location":"Room 2"},"confidence":0.9}"""
+        )
+        assertTrue(validCal is com.app.assistant.common.AppResult.Success)
+
+        val blockedSetting = com.app.assistant.ai.StructuredIntentValidator.parseAndValidate(
+            """{"action":"OPEN_SETTING","slots":{"setting":"wifi","exec":"rm"}}"""
+        )
+        assertTrue(blockedSetting is com.app.assistant.common.AppResult.Failure)
+    }
+
+    @Test
+    fun actionAuthorizationPolicy_gatesCalendarEventWithAuthAndConfirmation() {
+        val policy = com.app.assistant.domain.SecurityPolicyConfig(
+            voiceAuthEnabled = true,
+            requireAuthForNavigationAndAlarms = true
+        )
+        val engine = com.app.assistant.security.ActionAuthorizationEngine(
+            policyProvider = { policy },
+            isVoiceAuthConfigured = { true },
+            getLockoutRemainingSeconds = { 0L }
+        )
+        assertTrue(engine.requiresOwnerAuth(com.app.assistant.domain.SupportedActionType.ADD_CALENDAR_EVENT, policy))
+        assertTrue(engine.requiresExplicitConfirmation(com.app.assistant.domain.SupportedActionType.ADD_CALENDAR_EVENT, policy))
+        assertFalse(engine.requiresOwnerAuth(com.app.assistant.domain.SupportedActionType.OPEN_SETTING, policy))
+        assertFalse(engine.requiresOwnerAuth(com.app.assistant.domain.SupportedActionType.MEDIA_CONTROL, policy))
+    }
 }

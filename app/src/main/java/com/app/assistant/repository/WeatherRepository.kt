@@ -92,12 +92,14 @@ class WeatherRepository(
                     call: Call,
                     response: Response,
                 ) {
-                    if (response.isSuccessful) {
-                        val body = response.body?.string() ?: ""
-                        deferredResult.complete(extractCoordinates(body, cityName))
-                    } else {
-                        RedactingLogger.e("WeatherRepository", "Geocoding request unsuccessful: ${response.code}")
-                        deferredResult.complete(null)
+                    response.use { resp ->
+                        if (resp.isSuccessful) {
+                            val body = resp.body?.string() ?: ""
+                            deferredResult.complete(extractCoordinates(body, cityName))
+                        } else {
+                            RedactingLogger.e("WeatherRepository", "Geocoding request unsuccessful: ${resp.code}")
+                            deferredResult.complete(null)
+                        }
                     }
                 }
             },
@@ -130,14 +132,30 @@ class WeatherRepository(
     ): String? = withContext(Dispatchers.IO) {
         val geocoder = Geocoder(context, Locale.getDefault())
         return@withContext try {
-            val addresses = geocoder.getFromLocation(latitude, longitude, 1)
-            if (addresses?.isNotEmpty() == true) {
-                addresses[0].locality // This gives the city name
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                val deferred = CompletableDeferred<String?>()
+                geocoder.getFromLocation(
+                    latitude,
+                    longitude,
+                    1,
+                    object : Geocoder.GeocodeListener {
+                        override fun onGeocode(addresses: MutableList<android.location.Address>) {
+                            deferred.complete(addresses.firstOrNull()?.locality)
+                        }
+
+                        override fun onError(errorMessage: String?) {
+                            deferred.complete(null)
+                        }
+                    }
+                )
+                kotlinx.coroutines.withTimeoutOrNull(5_000L) { deferred.await() }
             } else {
-                null
+                @Suppress("DEPRECATION")
+                val addresses = geocoder.getFromLocation(latitude, longitude, 1)
+                addresses?.firstOrNull()?.locality
             }
         } catch (e: Exception) {
-            com.app.assistant.common.RedactingLogger.e("WeatherRepository", "Unexpected error", e)
+            RedactingLogger.e("WeatherRepository", "Reverse geocoding failed", e)
             null
         }
     }
@@ -180,12 +198,14 @@ class WeatherRepository(
                     call: Call,
                     response: Response,
                 ) {
-                    if (response.isSuccessful) {
-                        val body = response.body?.string() ?: ""
-                        deferredResult.complete(body)
-                    } else {
-                        RedactingLogger.e("WeatherRepository", "Weather data request unsuccessful: ${response.code}")
-                        deferredResult.complete(null)
+                    response.use { resp ->
+                        if (resp.isSuccessful) {
+                            val body = resp.body?.string() ?: ""
+                            deferredResult.complete(body)
+                        } else {
+                            RedactingLogger.e("WeatherRepository", "Weather data request unsuccessful: ${resp.code}")
+                            deferredResult.complete(null)
+                        }
                     }
                 }
             },

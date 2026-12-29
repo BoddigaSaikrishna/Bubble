@@ -45,8 +45,11 @@ object StructuredIntentValidator {
         SupportedActionType.SEND_SMS to setOf("recipient", "phone_number", "body"),
         SupportedActionType.SET_ALARM to setOf("time_expression", "day", "label"),
         SupportedActionType.SET_REMINDER to setOf("task", "time_expression", "day"),
+        SupportedActionType.ADD_CALENDAR_EVENT to setOf("title", "location", "time_expression", "day"),
         SupportedActionType.OPEN_APP to setOf("app_name"),
+        SupportedActionType.OPEN_SETTING to setOf("setting"),
         SupportedActionType.PLAY_MUSIC to setOf("query", "artist"),
+        SupportedActionType.MEDIA_CONTROL to setOf("control"),
         SupportedActionType.GET_WEATHER to setOf("location", "day"),
         SupportedActionType.NAVIGATE to setOf("destination"),
         SupportedActionType.READ_NOTIFICATIONS to setOf("app_filter"),
@@ -160,7 +163,7 @@ object StructuredIntentValidator {
             appendLine("You are BUBBLY's intent router. Respond ONLY with a single JSON object matching:")
             appendLine("""{"action":"<ACTION>","slots":{...},"reply":"<short reply>","confidence":0.0-1.0}""")
             appendLine("Allowed action values: $actionsCsv.")
-            appendLine("Allowed slot keys: contact, phone_number, recipient, body, time_expression, day, label, task, app_name, query, artist, location, destination, app_filter, key, note, category, topic.")
+            appendLine("Allowed slot keys: contact, phone_number, recipient, body, time_expression, day, label, task, title, app_name, setting, control, query, artist, location, destination, app_filter, key, note, category, topic.")
             appendLine("Never output code, shell commands, scripts, or authorization flags. Do not wrap in commentary.")
         }
 

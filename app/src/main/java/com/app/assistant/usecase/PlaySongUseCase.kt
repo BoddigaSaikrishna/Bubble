@@ -92,12 +92,16 @@ class PlaySongUseCase(
     }
 
     private suspend fun youtubeApiCall(query: String): Pair<String, String> {
+        val apiKey = loadYoutubeKey()
+        if (apiKey.isNullOrBlank()) {
+            return Pair("Missing API Key", "")
+        }
         val deferredResult = CompletableDeferred<Pair<String, String>>()
 
         val urlBuilder = "https://www.googleapis.com/youtube/v3/search"
             .toHttpUrlOrNull()
             ?.newBuilder()
-            ?.addQueryParameter("key", loadYoutubeKey())
+            ?.addQueryParameter("key", apiKey)
             ?.addQueryParameter("q", query)
             ?.addQueryParameter("type", "video")
             ?.addQueryParameter("part", "snippet")
@@ -114,21 +118,22 @@ class PlaySongUseCase(
             }
 
             override fun onResponse(call: Call, response: Response) {
-                if (response.isSuccessful) {
-                    val body = response.body?.string()
-                    if (body != null) {
-                        deferredResult.complete(extractVideoIdAndThumbnail(body))
+                response.use { resp ->
+                    if (resp.isSuccessful) {
+                        val body = resp.body?.string()
+                        if (body != null) {
+                            deferredResult.complete(extractVideoIdAndThumbnail(body))
+                        } else {
+                            deferredResult.complete(Pair("", ""))
+                        }
                     } else {
-                        deferredResult.complete(Pair("", ""))
-                    }
-                } else {
-                    if (response.code == 403) {
-                        deferredResult.complete(Pair("Missing API Key", ""))
-                    } else {
-                        deferredResult.complete(Pair("", ""))
+                        if (resp.code == 403 || resp.code == 400) {
+                            deferredResult.complete(Pair("Missing API Key", ""))
+                        } else {
+                            deferredResult.complete(Pair("", ""))
+                        }
                     }
                 }
-                response.close()
             }
         })
 

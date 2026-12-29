@@ -76,6 +76,21 @@ object LocalIntentRulesEngine {
         RegexOption.IGNORE_CASE
     )
 
+    private val mediaControlRegex = Regex(
+        "^(?:please\\s+)?(pause|resume|unpause|next|skip|previous|prev|stop)(?:\\s+(?:the\\s+)?(?:music|song|track|audio|media|playback))?$",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val openSettingRegex = Regex(
+        "^(?:please\\s+)?(?:open|show|go\\s+to)\\s+(?:the\\s+)?([A-Za-z][A-Za-z\\s-]{1,25}?)\\s+settings?(?:\\s+panel)?$",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val calendarEventRegex = Regex(
+        "^(?:please\\s+)?(?:add|create|schedule)\\s+(?:a\\s+)?(?:calendar\\s+event|event|meeting|appointment)(?:\\s+called|\\s+titled|\\s+for)?\\s+(.+?)(?:\\s+(?:on|at)\\s+(.+))?$",
+        RegexOption.IGNORE_CASE
+    )
+
     private val readNotificationsRegex = Regex(
         "^(?:please\\s+)?(?:read|show|check|get|list)\\s+(?:my\\s+)?(?:recent\\s+|new\\s+|unread\\s+)?notifications?(?:\\s+from\\s+(.+))?$",
         RegexOption.IGNORE_CASE
@@ -227,6 +242,50 @@ object LocalIntentRulesEngine {
                     actionType = SupportedActionType.NAVIGATE,
                     slots = mapOf("destination" to dest),
                     confidence = 0.93f,
+                    source = IntentSource.LOCAL_RULES
+                )
+            }
+        }
+
+        // Open supported Android Settings panel (checked BEFORE OPEN_APP so "open wifi settings" routes cleanly)
+        openSettingRegex.matchEntire(noTrailPunct)?.let { m ->
+            val setting = m.groupValues[1].trim()
+            if (com.app.assistant.integrations.DeviceIntegrationHelper.resolveSettingsAction(setting) != null) {
+                return StructuredIntent(
+                    actionType = SupportedActionType.OPEN_SETTING,
+                    slots = mapOf("setting" to setting),
+                    confidence = 0.93f,
+                    source = IntentSource.LOCAL_RULES
+                )
+            }
+        }
+
+        // Calendar event draft
+        calendarEventRegex.matchEntire(noTrailPunct)?.let { m ->
+            val title = m.groupValues[1].trim()
+            val timeExpr = m.groupValues[2].trim()
+            if (title.isNotEmpty()) {
+                val slots = buildMap {
+                    put("title", title)
+                    if (timeExpr.isNotEmpty()) put("time_expression", timeExpr)
+                }
+                return StructuredIntent(
+                    actionType = SupportedActionType.ADD_CALENDAR_EVENT,
+                    slots = slots,
+                    confidence = 0.91f,
+                    source = IntentSource.LOCAL_RULES
+                )
+            }
+        }
+
+        // Media transport controls (pause, resume, next, previous, stop)
+        mediaControlRegex.matchEntire(noTrailPunct)?.let { m ->
+            val control = m.groupValues[1].trim().lowercase()
+            if (com.app.assistant.integrations.DeviceIntegrationHelper.resolveMediaControlKey(control) != null) {
+                return StructuredIntent(
+                    actionType = SupportedActionType.MEDIA_CONTROL,
+                    slots = mapOf("control" to control),
+                    confidence = 0.92f,
                     source = IntentSource.LOCAL_RULES
                 )
             }

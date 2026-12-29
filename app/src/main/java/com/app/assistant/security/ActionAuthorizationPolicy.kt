@@ -243,7 +243,10 @@ class ActionAuthorizationEngine(
             SupportedActionType.OPEN_APP -> true
             SupportedActionType.SET_ALARM,
             SupportedActionType.SET_REMINDER,
+            SupportedActionType.ADD_CALENDAR_EVENT,
             SupportedActionType.NAVIGATE -> policy.requireAuthForNavigationAndAlarms
+            SupportedActionType.OPEN_SETTING,
+            SupportedActionType.MEDIA_CONTROL,
             SupportedActionType.PLAY_MUSIC,
             SupportedActionType.GET_WEATHER,
             SupportedActionType.GENERAL_CHAT -> false

@@ -112,7 +112,7 @@ fun MainViewModel.playSong(
         playSongUseCase.execute(
             prompt = prompt,
             onIntentTriggered = { action ->
-                _uiEvent.send(UIEvent.StartIntent(action.toIntent()))
+                _uiEvent.send(UIEvent.StartIntent(action.toIntent(getApplication())))
             },
             onSuccess = { songName, videoId, thumbnailUrl, videoUri ->
                 processResponse(
@@ -153,7 +153,7 @@ fun MainViewModel.navigate(
         navigateUseCase.execute(
             prompt = prompt,
             onIntentTriggered = { action ->
-                _uiEvent.send(UIEvent.StartIntent(action.toIntent()))
+                _uiEvent.send(UIEvent.StartIntent(action.toIntent(getApplication())))
             },
             onSuccess = { location, navigationUri ->
                 processResponse(
@@ -645,6 +645,64 @@ fun MainViewModel.dispatchStructuredIntent(
                             speak,
                             Category.OTHER
                         )
+                    }
+                }
+            }
+        }
+        SupportedActionType.ADD_CALENDAR_EVENT -> {
+            val title = intent.slots["title"].orEmpty().trim()
+            val location = intent.slots["location"].orEmpty().trim()
+            val timeHint = listOfNotNull(
+                intent.slots["day"]?.takeIf { it.isNotBlank() },
+                intent.slots["time_expression"]?.takeIf { it.isNotBlank() }
+            ).joinToString(" ")
+            val req = PendingActionRequest(
+                id = newSecurityRequestId(),
+                actionType = SupportedActionType.ADD_CALENDAR_EVENT,
+                title = "Add Calendar Event",
+                description = "Verify and confirm before opening a pre-filled Calendar event draft.",
+                targetLabel = title.ifBlank { "New event" },
+                secondaryPayload = listOfNotNull(timeHint.ifBlank { null }, location.ifBlank { null }).joinToString(" · ").ifBlank { null }
+            )
+            executeWithAuthorization(req, loadingItemId, speak, Category.OTHER) {
+                val app = getApplication<Application>()
+                when (val res = com.app.assistant.integrations.DeviceIntegrationHelper.openCalendarEventDraft(
+                    context = app,
+                    title = title,
+                    location = location
+                )) {
+                    is com.app.assistant.common.AppResult.Success -> {
+                        val note = if (timeHint.isNotBlank()) " (Suggested time: $timeHint)" else ""
+                        processResponse("${res.data}$note", loadingItemId, speak, Category.OTHER)
+                    }
+                    is com.app.assistant.common.AppResult.Failure -> {
+                        processResponse(res.message, loadingItemId, speak, Category.OTHER)
+                    }
+                }
+            }
+        }
+        SupportedActionType.OPEN_SETTING -> {
+            val settingName = intent.slots["setting"].orEmpty().ifBlank { "system" }
+            viewModelScope.launch {
+                when (val res = com.app.assistant.integrations.DeviceIntegrationHelper.openSystemSetting(getApplication(), settingName)) {
+                    is com.app.assistant.common.AppResult.Success -> {
+                        processResponse("Opened ${res.data}.", loadingItemId, speak, Category.OTHER)
+                    }
+                    is com.app.assistant.common.AppResult.Failure -> {
+                        processResponse(res.message, loadingItemId, speak, Category.OTHER)
+                    }
+                }
+            }
+        }
+        SupportedActionType.MEDIA_CONTROL -> {
+            val control = intent.slots["control"].orEmpty()
+            viewModelScope.launch {
+                when (val res = com.app.assistant.integrations.DeviceIntegrationHelper.dispatchMediaControl(getApplication(), control)) {
+                    is com.app.assistant.common.AppResult.Success -> {
+                        processResponse(res.data, loadingItemId, speak, Category.OTHER)
+                    }
+                    is com.app.assistant.common.AppResult.Failure -> {
+                        processResponse(res.message, loadingItemId, speak, Category.OTHER)
                     }
                 }
             }

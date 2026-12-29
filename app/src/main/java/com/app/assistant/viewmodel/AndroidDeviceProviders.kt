@@ -30,18 +30,14 @@ class AndroidResourceProvider(private val context: Context) : ResourceProvider {
     }
 }
 
-fun DeviceAction.toIntent(): Intent {
+fun DeviceAction.toIntent(context: Context? = null): Intent {
     return when (this) {
         is DeviceAction.MakeCall -> Intent(Intent.ACTION_CALL).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            data = Uri.parse("tel:$phoneNumber")
+            data = Uri.parse(com.app.assistant.integrations.DeviceIntegrationHelper.encodeTelUri(phoneNumber))
         }
         is DeviceAction.NavigateTo -> {
-            val gmmIntentUri = Uri.parse("google.navigation:q=$location")
-            Intent(Intent.ACTION_VIEW, gmmIntentUri).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                setPackage("com.google.android.apps.maps")
-            }
+            com.app.assistant.integrations.DeviceIntegrationHelper.buildNavigationIntent(context, location)
         }
         is DeviceAction.PlaySong -> Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/watch?v=$videoId")).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
