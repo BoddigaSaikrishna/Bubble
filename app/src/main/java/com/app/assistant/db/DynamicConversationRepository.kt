@@ -12,6 +12,19 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/**
+ * Pure-Kotlin helper matching encrypted conversation titles and in-memory decrypted bodies.
+ * Never persists plaintext search indexes to disk.
+ */
+object ConversationSearchMatcher {
+    fun matches(query: String, title: String, messageBodies: List<String>): Boolean {
+        val needle = query.trim()
+        if (needle.isEmpty()) return true
+        if (title.contains(needle, ignoreCase = true)) return true
+        return messageBodies.any { it.contains(needle, ignoreCase = true) }
+    }
+}
+
 class DynamicConversationRepository(
     context: Context,
 ) {
@@ -179,6 +192,43 @@ class DynamicConversationRepository(
                 dao.deleteGroupById(groupId)
             }
         }
+    }
+
+    /**
+     * Searches decrypted group titles and decrypted message bodies strictly in memory.
+     * Returns matching `groupId`s only; plaintext is never cached or persisted to disk.
+     */
+    suspend fun searchGroupIdsByQuery(query: String): Set<Long> = withContext(Dispatchers.IO) {
+        val needle = query.trim()
+        if (needle.isEmpty()) return@withContext emptySet()
+        val matches = mutableSetOf<Long>()
+        val groups = dao.getAllGroups()
+        for (entity in groups) {
+            val title = try {
+                if (entity.titleIv.isNotEmpty()) {
+                    EncryptionUtil.decrypt(entity.title, entity.titleIv)
+                } else {
+                    entity.title
+                }
+            } catch (_: Exception) {
+                ""
+            }
+            if (title.contains(needle, ignoreCase = true)) {
+                matches.add(entity.groupId)
+                continue
+            }
+            val bodies = dao.getMessagesForGroup(entity.groupId).mapNotNull { msg ->
+                try {
+                    EncryptionUtil.decrypt(msg.text, msg.iv)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            if (ConversationSearchMatcher.matches(needle, title, bodies)) {
+                matches.add(entity.groupId)
+            }
+        }
+        matches
     }
 
     suspend fun loadAllGroups(): MutableList<Group> {

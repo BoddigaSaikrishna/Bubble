@@ -553,7 +553,10 @@ fun AiProviderConfigScreen(
                                 label = { Text("Server Compatibility Preset") },
                                 trailingIcon = {
                                     IconButton(onClick = { presetMenuExpanded = true }) {
-                                        Icon(painter = painterResource(id = R.drawable.ic_arrow_drop_down), contentDescription = null)
+                                        Icon(
+                                            painter = painterResource(id = R.drawable.ic_arrow_drop_down),
+                                            contentDescription = "Select server compatibility preset"
+                                        )
                                     }
                                 },
                                 shape = RoundedCornerShape(14.dp),
@@ -607,7 +610,7 @@ fun AiProviderConfigScreen(
                                 Text("Advanced Payload & Role Mappings", style = MaterialTheme.typography.labelLarge)
                                 Icon(
                                     imageVector = if (showAdvancedCustom) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                    contentDescription = null
+                                    contentDescription = if (showAdvancedCustom) "Collapse advanced payload settings" else "Expand advanced payload settings"
                                 )
                             }
                         }

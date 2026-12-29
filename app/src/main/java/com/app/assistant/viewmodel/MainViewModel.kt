@@ -83,12 +83,16 @@ class MainViewModel(
     val pendingAttachmentConsent: StateFlow<com.app.assistant.ai.PendingAttachmentConsent?> =
         _pendingAttachmentConsent.asStateFlow()
 
+    private val _isGenerating = MutableStateFlow(false)
+    val isGenerating: StateFlow<Boolean> = _isGenerating.asStateFlow()
+
     private var activeStreamJob: kotlinx.coroutines.Job? = null
     private val lastApprovedAttachmentIds = mutableSetOf<Long>()
 
     fun cancelActiveGeneration() {
         activeStreamJob?.cancel()
         activeStreamJob = null
+        _isGenerating.value = false
     }
 
     fun resolvePendingAttachmentConsent(approvedIds: Set<Long>) {
@@ -661,6 +665,8 @@ class MainViewModel(
         }
     }
 
+    suspend fun searchGroupIdsByQuery(query: String): Set<Long> = repository.searchGroupIdsByQuery(query)
+
     fun loadMessagesFromGroup(groupId: Long) {
         viewModelScope.launch {
             val newMessages = repository.loadMessagesForGroup(groupId)
@@ -949,6 +955,7 @@ class MainViewModel(
         val isLocalOnly = processChatCommandUseCase.isPrimaryTargetLocalOnly()
 
         activeStreamJob = viewModelScope.launch {
+            _isGenerating.value = true
             var fullResponse = ""
             var hasStarted = false
             
@@ -1038,6 +1045,8 @@ class MainViewModel(
             } catch (e: Exception) {
                 com.app.assistant.common.RedactingLogger.e("MainViewModel", "Streaming error", e)
                 fullResponse = "Error occurred while streaming response."
+            } finally {
+                _isGenerating.value = false
             }
 
             val index = chatList.indexOfFirst { it.id == loadingItemId }

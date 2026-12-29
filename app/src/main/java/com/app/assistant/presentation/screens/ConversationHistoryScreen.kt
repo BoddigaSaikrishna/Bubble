@@ -33,10 +33,12 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
@@ -59,15 +61,44 @@ fun ConversationHistoryScreen(
     onDeleteGroup: (Long) -> Unit,
     onStartNewChat: () -> Unit,
     onClearCurrentChat: () -> Unit,
+    onSearchBodies: (suspend (String) -> Set<Long>)? = null,
     onBack: () -> Unit
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var groupPendingDelete by remember { mutableStateOf<Group?>(null) }
     var showClearDialog by remember { mutableStateOf(false) }
+    var bodyMatchIds by remember { mutableStateOf<Set<Long>?>(null) }
+    var isSearchingBodies by remember { mutableStateOf(false) }
 
-    val filteredGroups = remember(groups, searchQuery) {
-        if (searchQuery.isBlank()) groups
-        else groups.filter { it.title.contains(searchQuery.trim(), ignoreCase = true) }
+    LaunchedEffect(searchQuery, groups, onSearchBodies) {
+        val trimmed = searchQuery.trim()
+        if (trimmed.isEmpty() || onSearchBodies == null) {
+            bodyMatchIds = null
+            isSearchingBodies = false
+            return@LaunchedEffect
+        }
+        isSearchingBodies = true
+        delay(250)
+        bodyMatchIds = try {
+            onSearchBodies(trimmed)
+        } catch (_: Exception) {
+            null
+        } finally {
+            isSearchingBodies = false
+        }
+    }
+
+    val filteredGroups = remember(groups, searchQuery, bodyMatchIds) {
+        val trimmed = searchQuery.trim()
+        if (trimmed.isEmpty()) {
+            groups
+        } else {
+            val matches = bodyMatchIds
+            groups.filter { group ->
+                group.title.contains(trimmed, ignoreCase = true) ||
+                    (matches != null && group.groupId in matches)
+            }
+        }
     }
 
     BubblyBackground {
@@ -112,7 +143,10 @@ fun ConversationHistoryScreen(
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = { searchQuery = it },
-                    placeholder = { Text("Search encrypted conversations...") },
+                    placeholder = { Text("Search encrypted titles & messages...") },
+                    supportingText = if (isSearchingBodies) {
+                        { Text("Searching encrypted threads in memory...", color = BubblyColors.NeonCyan) }
+                    } else null,
                     leadingIcon = {
                         Icon(
                             imageVector = Icons.Default.Search,

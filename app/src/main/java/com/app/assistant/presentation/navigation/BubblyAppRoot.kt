@@ -148,6 +148,7 @@ fun BubblyAppRoot(
                         navController.popBackStack(BubblyRoutes.MAIN_ASSISTANT, inclusive = false)
                     },
                     onClearCurrentChat = { mainViewModel.clearBoxes() },
+                    onSearchBodies = { query -> mainViewModel.searchGroupIdsByQuery(query) },
                     onBack = { navController.popBackStack() }
                 )
             }

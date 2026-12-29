@@ -166,6 +166,7 @@ fun MainAssistantScreen(
     val groupList by mainViewModel.groupList.collectAsState(initial = emptyList())
     val chatList = mainViewModel.chatList
     val isSpeaking by mainViewModel.isSpeaking.collectAsState()
+    val isGenerating by mainViewModel.isGenerating.collectAsState()
     val isListening by mainViewModel.isListening.collectAsState()
     val isVoiceProcessing by mainViewModel.isVoiceProcessing.collectAsState()
     val isHandsFree by mainViewModel.isHandsFreeModeActive.collectAsState()
@@ -271,6 +272,7 @@ fun MainAssistantScreen(
             groupList = groupList,
             question = question,
             isSpeaking = isSpeaking,
+            isGenerating = isGenerating,
             isListening = isListening,
             isVoiceProcessing = isVoiceProcessing,
             isMicReady = isMicReady,
@@ -313,6 +315,7 @@ fun MainAssistantScreen(
             onQuestionChange = { mainViewModel.setQuestion(it) },
             onStartListening = { mainViewModel.startSpeechRecognition() },
             onStopSpeaking = { mainViewModel.stopTextToSpeech() },
+            onStopGenerating = { mainViewModel.cancelActiveGeneration() },
             onProcessQuestion = { fm, kc, isVoice -> mainViewModel.processQuestion(fm, kc, isVoice) },
             onRemoveAttachment = { mainViewModel.removeSelectedAttachment(it) },
             onAttachClick = { type ->
@@ -591,6 +594,7 @@ private fun BubblyAssistantBody(
     groupList: List<Group>,
     question: String,
     isSpeaking: Boolean,
+    isGenerating: Boolean,
     isListening: Boolean,
     isVoiceProcessing: Boolean,
     isMicReady: Boolean,
@@ -621,6 +625,7 @@ private fun BubblyAssistantBody(
     onQuestionChange: (String) -> Unit,
     onStartListening: () -> Unit,
     onStopSpeaking: () -> Unit,
+    onStopGenerating: () -> Unit,
     onProcessQuestion: (androidx.compose.ui.focus.FocusManager, androidx.compose.ui.platform.SoftwareKeyboardController, Boolean) -> Unit,
     onRemoveAttachment: (com.app.assistant.model.Attachment) -> Unit,
     onAttachClick: (String) -> Unit,
@@ -914,7 +919,14 @@ private fun BubblyAssistantBody(
                                     color = statusColorFor(assistantStatus),
                                     icon = Icons.Default.Mic
                                 )
-                                if (isSpeaking) {
+                                if (isGenerating) {
+                                    BubblyStatusPill(
+                                        text = "Stop Generating",
+                                        color = BubblyColors.AmberWarning,
+                                        icon = Icons.Default.Stop,
+                                        modifier = Modifier.clickable { onStopGenerating() }
+                                    )
+                                } else if (isSpeaking) {
                                     BubblyStatusPill(
                                         text = "Stop Speaking",
                                         color = BubblyColors.CrimsonAlert,

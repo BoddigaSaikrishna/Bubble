@@ -10,6 +10,7 @@ import androidx.activity.ComponentActivity
 
 class AssistActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        com.app.assistant.common.BubblyCrashHandler.install()
         super.onCreate(savedInstanceState)
         allowOnLockScreen()
 
@@ -45,6 +46,7 @@ class AssistActivity : ComponentActivity() {
             val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
             keyguardManager.requestDismissKeyguard(this, null)
         } else {
+            @Suppress("DEPRECATION")
             this.window.addFlags(
                 WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD or
                     WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
